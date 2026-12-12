@@ -11,5 +11,10 @@
     "subtitle": "Credits only go up.",
     "description": "Network School members give each other kindness credits; credits only go up.",
     "primaryCategory": "social"
+  },
+  "accountAssociation": {
+    "header": "eyJmaWQiOjMzNTQ2NzMsInR5cGUiOiJjdXN0b2R5Iiwia2V5IjoiMHgyMjUxNEU2NUFlREZlMTk5MDIyZjUxMkUyREUyY2QwRjUwQjk2MDk1In0",
+    "payload": "eyJkb21haW4iOiJucy1raW5kbmVzcy1jcmVkaXRzLnZlcmNlbC5hcHAifQ",
+    "signature": "S0cSkmpJU5icxTqO+Jt/ieHrxLzPS+7WWVvb1EyL21o/plhLzkyIRVlQAODAfQOgGAF2NMHlsjGuJ9QKaLIybhs="
   }
 }
