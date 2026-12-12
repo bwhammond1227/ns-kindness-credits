@@ -1,0 +1,822 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+<meta name="color-scheme" content="light dark" />
+<link rel="icon" href="data:," />
+<title>NS Kindness Credits</title>
+<meta name="description" content="Give kindness credits for real moments at Network School — helping out, showing up on time, a great intro. Now with a joke Social Credit Score™ that only goes up." />
+<meta property="og:title" content="NS Kindness Credits" />
+<meta property="og:description" content="It only goes up, it's only for nice things, and nobody ever gets punished. Thank someone, boost their Social Credit Score™." />
+<meta property="og:type" content="website" />
+<meta property="og:image" content="https://ns-kindness-credits.vercel.app/assets/embed.webp" />
+<meta name="theme-color" content="#7C5CFC" />
+<meta property="fc:frame" content="vNext" />
+<meta property="fc:frame:image" content="https://ns-kindness-credits.vercel.app/assets/embed.webp" />
+<meta property="fc:frame:image:aspect_ratio" content="1.91:1" />
+<meta property="fc:frame:button:1" content="Give a kindness credit" />
+<meta property="fc:frame:button:1:action" content="link" />
+<meta property="fc:frame:button:1:target" content="https://ns-kindness-credits.vercel.app/" />
+<meta name="fc:miniapp" content='{"version":"1","imageUrl":"https://ns-kindness-credits.vercel.app/assets/embed.webp","button":{"title":"Give a kindness credit","action":{"type":"launch_miniapp","name":"NS Kindness Credits","url":"https://ns-kindness-credits.vercel.app/","splashImageUrl":"https://ns-kindness-credits.vercel.app/assets/embed.webp","splashBackgroundColor":"#7C5CFC"}}}' />
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Manrope:wght@500;600;700;800&display=swap" rel="stylesheet">
+<style>
+  *{box-sizing:border-box}
+  [hidden]{display:none !important}
+  :root{
+    --purple:#7C5CFC; --purple-soft:#EFE9FE;
+    --bg:#F4F2FA; --card:#FFFFFF; --ink:#241A3F; --muted:#6A5C8F; --line:#E2D9F5;
+    --gold:#B97E0B; --gold-soft:#FDF3DC; --gold-coin:#F5B81E;
+    --red:#C22E2E; --red-soft:#FDECEC;
+    --radius:16px;
+    --bottom-padding:0px;
+  }
+  @media (prefers-color-scheme: dark){
+    :root{
+      --bg:#140D29; --card:#1E1539; --ink:#EFE9FD; --muted:#B3A4DA; --line:#3D2D6B;
+      --purple-soft:#2A1D52; --gold:#F0BE4E; --gold-soft:#33270C; --red-soft:#3A1414;
+    }
+  }
+  body{margin:0;font-family:"Manrope",system-ui,-apple-system,Segoe UI,Roboto,sans-serif;background:var(--bg);color:var(--ink);padding-bottom:max(env(safe-area-inset-bottom,0px),var(--bottom-padding,0px));-webkit-font-smoothing:antialiased}
+  button{font-family:inherit;cursor:pointer;min-height:44px}
+  input{font-family:inherit;font-size:15px;color:var(--ink)}
+  .shell{max-width:540px;margin:0 auto;padding:18px 16px 48px}
+
+  header{margin-bottom:14px}
+  header .place{font-size:12px;font-weight:700;letter-spacing:.06em;text-transform:uppercase;color:var(--purple);margin:0 0 4px}
+  @media (prefers-color-scheme: dark){header .place{color:#C4B0FA}}
+  header h1{font-size:24px;line-height:1.15;letter-spacing:-.02em;margin:0 0 5px;font-weight:800}
+  header p{margin:0;font-size:14px;line-height:1.45;color:var(--muted);max-width:46ch}
+  header p strong{color:var(--ink)}
+
+  /* YOUR CREDITS */
+  .you-card{background:var(--card);border:1px solid var(--line);border-radius:var(--radius);padding:13px 14px;margin-bottom:12px}
+  .you-card h2{margin:0 0 9px;font-size:15px}
+  .stats{display:grid;grid-template-columns:1fr 1fr 1fr;gap:8px}
+  .stat{background:var(--bg);border-radius:12px;padding:7px 10px;text-align:center}
+  .stat b{display:block;font-size:19px;line-height:1.1}
+  .stat span{font-size:12px;font-weight:700;color:var(--muted)}
+  .stat .coin{color:var(--gold)}
+  .you-note{margin:9px 0 0;font-size:12.5px;line-height:1.5;color:var(--muted)}
+  .score-hero{margin-top:11px;background:linear-gradient(135deg,#241A3F,#3D2D6B);color:#fff;border-radius:14px;padding:12px 14px;position:relative;overflow:hidden}
+  @media (prefers-color-scheme: dark){.score-hero{background:linear-gradient(135deg,#2A1D52,#1A1038);border:1px solid var(--line)}}
+  .score-hero::after{content:"♥";position:absolute;right:10px;top:2px;font-size:56px;opacity:.10;line-height:1}
+  .score-label{font-size:12px;font-weight:800;letter-spacing:.08em;text-transform:uppercase;opacity:.75;margin:0}
+  .score-main{display:flex;align-items:baseline;gap:10px;margin:4px 0 1px;flex-wrap:wrap}
+  .score-num{font-size:34px;line-height:1;font-weight:800;letter-spacing:-.03em}
+  .score-delta{font-size:13px;font-weight:800;background:#F5B81E;color:#3D2A00;padding:4px 8px;border-radius:999px}
+  .score-tier{font-size:14px;font-weight:700;margin:0}
+  .score-tier b{color:#F5B81E}
+  .score-bar{height:8px;background:rgba(255,255,255,.18);border-radius:999px;overflow:hidden;margin:9px 0 6px}
+  .score-bar i{display:block;height:100%;background:#F5B81E;border-radius:999px;transition:width .4s ease}
+  .score-next{font-size:12px;opacity:.85;margin:0;line-height:1.5}
+  .score-formula{font-size:12px;opacity:.7;margin:6px 0 0;line-height:1.5}
+
+  /* STANDINGS */
+  .standings{background:var(--card);border:1px solid var(--line);border-radius:var(--radius);padding:16px;margin-bottom:22px}
+  .standings h2{margin:0;font-size:17px}
+  .standings .sub{margin:4px 0 14px;font-size:13px;color:var(--muted);line-height:1.5}
+  .standing-row{display:flex;align-items:center;gap:11px;padding:10px 0;border-top:1px solid var(--line)}
+  .standing-row:first-of-type{border-top:0}
+  .rank{width:26px;height:26px;flex:none;border-radius:50%;background:var(--bg);display:flex;align-items:center;justify-content:center;font-size:12px;font-weight:800;color:var(--muted)}
+  .rank.top{background:var(--gold-coin);color:#5C3D00}
+  .standing-main{flex:1;min-width:0}
+  .standing-main b{font-size:14.5px;display:block;line-height:1.2;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .standing-main span{font-size:12px;color:var(--muted)}
+  .standing-score{text-align:right;flex:none}
+  .standing-score b{font-size:18px;line-height:1;display:block}
+  .standing-score span{font-size:12px;font-weight:800;letter-spacing:.04em;text-transform:uppercase;color:var(--gold)}
+  .standings-note{margin:12px 0 0;font-size:12px;line-height:1.55;color:var(--muted);background:var(--bg);border-radius:10px;padding:10px 12px}
+
+  /* MOST THANKED */
+  .thanked{background:var(--gold-soft);border-radius:var(--radius);padding:13px 16px;margin-bottom:22px}
+  .thanked h2{margin:0 0 8px;font-size:13px;font-weight:800;color:var(--gold);letter-spacing:.02em}
+  .thanked .row{display:flex;flex-wrap:wrap;gap:6px}
+  .thanked .who{background:var(--card);border-radius:999px;padding:6px 11px;font-size:13px;font-weight:700}
+  .thanked .who b{color:var(--gold)}
+  .thanked p{margin:9px 0 0;font-size:12px;color:var(--muted)}
+
+  /* GIVE */
+  .give-card{background:var(--card);border:1px solid var(--line);border-radius:var(--radius);padding:16px;margin-bottom:22px}
+  .give-card h2{margin:0 0 4px;font-size:17px}
+  .give-card .sub{margin:0 0 14px;font-size:13px;color:var(--muted);line-height:1.5}
+  .give-card label{display:block;font-size:12px;font-weight:800;color:var(--muted);margin:14px 0 6px}
+  .give-card label:first-of-type{margin-top:0}
+  .give-card input[type="text"]{width:100%;border:1px solid var(--line);background:var(--bg);border-radius:10px;padding:11px 12px;min-height:44px}
+  .chips{display:flex;flex-wrap:wrap;gap:6px}
+  .chip{border:1px solid var(--line);background:var(--bg);color:var(--ink);border-radius:999px;padding:0 13px;font-size:13.5px;font-weight:700;min-height:38px}
+  .chip[aria-pressed="true"]{background:var(--purple);border-color:var(--purple);color:#fff}
+  .chip:active{transform:scale(.97)}
+  .form-err{display:none;margin-top:12px;background:var(--red-soft);color:var(--red);border-radius:10px;padding:10px 12px;font-size:13px;line-height:1.5;font-weight:600}
+  .form-err.show{display:block}
+  .give-submit{width:100%;margin-top:14px;background:var(--purple);color:#fff;border:0;border-radius:12px;font-weight:800;font-size:15.5px}
+  .give-submit:active{transform:scale(.99)}
+  .share-row{display:none;margin-top:12px;background:var(--gold-soft);border-radius:12px;padding:12px}
+  .share-row.show{display:block}
+  .share-row p{margin:0 0 9px;font-size:13.5px;line-height:1.5;font-weight:600}
+  .share-row button{width:100%;background:var(--ink);color:var(--bg);border:0;border-radius:10px;font-weight:800;font-size:14px}
+
+  /* ON-CHAIN TIP */
+  .tip-box{margin-top:16px;border:1px dashed var(--line);border-radius:12px;padding:12px 12px 13px;background:var(--bg)}
+  .tip-toggle{width:100%;background:none;border:0;color:var(--ink);font-weight:800;font-size:14.5px;display:flex;justify-content:space-between;align-items:center;gap:8px;padding:2px 0;min-height:40px;text-align:left}
+  .tip-toggle span{font-size:12px;color:var(--muted);font-weight:700;flex:none}
+  .tip-body{margin-top:4px}
+  .tip-intro{margin:0 0 10px;font-size:12.5px;color:var(--muted);line-height:1.55}
+  .wallet-row{display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:2px}
+  .wallet-btn{background:var(--ink);color:var(--bg);border:0;border-radius:10px;font-weight:800;font-size:13.5px;padding:0 14px}
+  .wallet-addr{font-size:12.5px;color:var(--muted);font-family:ui-monospace,SFMono-Regular,Menlo,monospace}
+  .tip-box input[type="text"],.tip-box input[type="number"]{width:100%;border:1px solid var(--line);background:var(--card);border-radius:10px;padding:11px 12px;min-height:44px}
+  .mono{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:13.5px}
+  .tip-send{width:100%;margin-top:14px;background:var(--gold-coin);color:#3D2A00;border:0;border-radius:12px;font-weight:800;font-size:15px}
+  .tip-send:disabled{opacity:.55;cursor:default}
+  .tip-send:active{transform:scale(.99)}
+  .tip-status{display:none;margin-top:12px;border-radius:10px;padding:10px 12px;font-size:13px;line-height:1.55;font-weight:600;background:var(--purple-soft);color:var(--ink);overflow-wrap:anywhere}
+  .tip-status.show{display:block}
+  .tip-status.err{background:var(--red-soft);color:var(--red)}
+  .tip-status a{color:var(--purple);font-weight:800}
+  @media (prefers-color-scheme: dark){.tip-status a{color:#C4B0FA}}
+  .tx-link{color:var(--purple);font-weight:800;text-decoration:none}
+  @media (prefers-color-scheme: dark){.tx-link{color:#C4B0FA}}
+
+  /* FEED */
+  .feed-head{display:flex;align-items:baseline;justify-content:space-between;margin:0 2px 12px}
+  .feed-head h2{margin:0;font-size:17px}
+  .feed-head span{font-size:12.5px;color:var(--muted)}
+  .credit{background:var(--card);border:1px solid var(--line);border-radius:var(--radius);padding:14px 16px;margin-bottom:10px}
+  .credit.mine{border-color:var(--gold-coin);border-width:1.5px}
+  .credit .who-line{display:flex;align-items:center;gap:9px}
+  .avatar{width:34px;height:34px;border-radius:50%;flex:none;display:flex;align-items:center;justify-content:center;color:#fff;font-size:13px;font-weight:800}
+  .who-text{font-size:14.5px;line-height:1.35;min-width:0}
+  .who-text b{font-weight:800}
+  .coin-badge{margin-left:auto;flex:none;width:30px;height:30px;border-radius:50%;background:radial-gradient(circle at 35% 30%,#FFE08A,var(--gold-coin) 65%,#D99A06);display:flex;align-items:center;justify-content:center;color:#7A5200;font-size:15px;box-shadow:inset 0 0 0 2px rgba(255,255,255,.45)}
+  .cat{display:inline-block;margin-top:9px;background:var(--purple-soft);color:var(--purple);border-radius:999px;padding:4px 10px;font-size:12px;font-weight:800}
+  @media (prefers-color-scheme: dark){.cat{color:#C4B0FA}}
+  .credit .note-text{margin:8px 0 0;font-size:14px;line-height:1.55}
+  .credit .meta{margin:9px 0 0;font-size:12px;color:var(--muted);display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+  .sample-tag{font-size:12px;font-weight:800;letter-spacing:.06em;text-transform:uppercase;background:var(--bg);border:1px solid var(--line);border-radius:5px;padding:2px 6px;color:var(--muted)}
+  .cast-btn{margin-left:auto;background:none;border:0;color:var(--purple);font-weight:800;font-size:12.5px;min-height:36px;padding:0 6px}
+  @media (prefers-color-scheme: dark){.cast-btn{color:#C4B0FA}}
+  .empty{background:var(--card);border:1px dashed var(--line);border-radius:var(--radius);padding:22px 16px;text-align:center;color:var(--muted);font-size:14px;line-height:1.6}
+  .note{font-size:12px;color:var(--muted);line-height:1.6;text-align:center;padding:14px 10px 0;margin:0}
+
+  .toast{position:fixed;left:50%;transform:translateX(-50%) translateY(16px);bottom:calc(20px + max(env(safe-area-inset-bottom,0px),var(--bottom-padding,0px)));background:var(--ink);color:var(--bg);padding:11px 16px;border-radius:999px;font-size:13.5px;font-weight:700;opacity:0;pointer-events:none;transition:.25s;z-index:70;max-width:calc(100% - 32px);text-align:center;box-shadow:0 10px 26px rgba(0,0,0,.25)}
+  .toast.show{opacity:1;transform:translateX(-50%) translateY(0)}
+  @media (prefers-reduced-motion: reduce){*{transition:none !important;animation:none !important}}
+  .chip:focus-visible,button:focus-visible,input:focus-visible{outline:2px solid var(--purple);outline-offset:2px}
+  /* Mobile: the give-a-credit form sits right under the score card, above the standings */
+  @media (max-width:640px){
+    .shell{display:flex;flex-direction:column}
+    header{order:1}
+    .you-card{order:2}
+    .give-card{order:3}
+    .standings{order:4}
+    .thanked{order:5}
+    .feed-head{order:6}
+    #feed{order:7}
+    .note{order:8}
+  }
+</style>
+</head>
+<body>
+<div class="shell">
+
+  <header>
+    <p class="place">Network School · Astana</p>
+    <h1>Kindness Credits</h1>
+    <p><strong>Credits only go up. Nobody gets punished.</strong> Thank someone kind — their Social Credit Score™ goes up.</p>
+  </header>
+
+  <section class="you-card" aria-label="Your credits">
+    <h2>Your credits</h2>
+    <div class="stats">
+      <div class="stat"><b id="statReceived">0</b><span>received <span class="coin">♥</span></span></div>
+      <div class="stat"><b id="statGiven">0</b><span>given</span></div>
+      <div class="stat"><b id="statWeek">0</b><span>given this week</span></div>
+    </div>
+    <div class="score-hero" aria-label="Your social credit score">
+      <p class="score-label">Your Social Credit Score™</p>
+      <div class="score-main"><span class="score-num" id="myScore">1000</span><span class="score-delta" id="myDelta">+0 this session</span></div>
+      <p class="score-tier">Rank: <b id="myTier">Certified Decent Human</b></p>
+      <div class="score-bar" aria-hidden="true"><i id="myScoreBar" style="width:8%"></i></div>
+      <p class="score-next" id="myNext">50 points to Good Citizen — get thanked once and you're there.</p>
+      <p class="score-formula">How it works: 1,000 base for existing + 50 per credit received + 20 per credit given. It literally cannot go down.</p>
+    </div>
+    <p class="you-note">No streaks to lose, no score to defend — the only way is up.</p>
+  </section>
+
+  <section class="standings" aria-label="Social credit standings">
+    <h2>🏆 Social Credit Standings</h2>
+    <p class="sub">The official* ranking of kindness. <i>*Not official. Not enforced. Pure bragging rights.</i></p>
+    <div id="standingsList"></div>
+    <p class="standings-note">⚖️ <b>The rules (all of them):</b> Scores only go up. There are no deductions, no penalties, and no way to lose points — not for being late, not for anything. The only way to climb is to be kind or be thanked. Yes, giving counts too, because givers should win as well.</p>
+  </section>
+
+  <section class="thanked" aria-label="Most thanked this week">
+    <h2>♥ MOST THANKED THIS WEEK</h2>
+    <div class="row" id="thankedRow"></div>
+    <p>Not a leaderboard — just who's been getting thanked lately. Real credits from the last 7 days; the sample credits below don't count.</p>
+  </section>
+
+  <form class="give-card" id="giveForm" novalidate>
+    <h2>Give a credit</h2>
+    <p class="sub">Who did something kind? Pick a name or type one, tap what they did, send. Done.</p>
+
+    <label for="fWho">Who are you thanking?</label>
+    <input type="text" id="fWho" maxlength="40" placeholder="Name or @handle" autocomplete="off" />
+    <div class="chips" id="peopleChips" style="margin-top:8px"></div>
+
+    <label>What did they do?</label>
+    <div class="chips" id="catChips"></div>
+
+    <label for="fNote">One line on what happened (optional)</label>
+    <input type="text" id="fNote" maxlength="120" placeholder="e.g. Carried my bags up four floors in the snow" autocomplete="off" />
+
+    <div class="tip-box">
+      <button type="button" class="tip-toggle" id="tipToggle" aria-expanded="false">💸 Add an on-chain tip <span>Base · ETH or USDC</span></button>
+      <div class="tip-body" id="tipBody" hidden>
+        <p class="tip-intro">Send real money from your wallet straight to theirs on Base — the app never touches it, and your wallet asks you to confirm before anything moves.</p>
+        <div class="wallet-row">
+          <button type="button" class="wallet-btn" id="walletBtn">Connect wallet</button>
+          <span class="wallet-addr" id="walletAddr"></span>
+        </div>
+        <label for="tipAddr">Their wallet address (Base)</label>
+        <input type="text" id="tipAddr" class="mono" maxlength="42" placeholder="0x…" autocomplete="off" spellcheck="false" />
+        <label>Token</label>
+        <div class="chips" id="tokenChips"></div>
+        <label>Amount</label>
+        <div class="chips" id="amtChips"></div>
+        <input type="number" id="tipAmt" min="0" step="any" placeholder="Custom amount" style="margin-top:8px" />
+        <button type="button" class="tip-send" id="tipSend">Send tip</button>
+        <div class="tip-status" id="tipStatus" role="status"></div>
+      </div>
+    </div>
+
+    <div class="form-err" id="formErr" role="alert"></div>
+    <button type="submit" class="give-submit">Send credit ♥</button>
+
+    <div class="share-row" id="shareRow">
+      <p id="shareText">Credit sent! Want to cast it so they see it twice?</p>
+      <button type="button" id="shareBtn">Cast it</button>
+    </div>
+  </form>
+
+  <div class="feed-head">
+    <h2>Recent kindness</h2>
+    <span id="feedCount"></span>
+  </div>
+  <div id="feed"></div>
+
+  <p class="note">Credits marked SAMPLE are starter examples so the feed isn't empty on day one. Credits you give are saved on this device. On-chain tips are real transfers from your own wallet on Base.</p>
+</div>
+
+<div class="toast" id="toast"></div>
+
+<script src="https://cdn.jsdelivr.net/npm/@farcaster/miniapp-sdk@0.1.8/dist/index.min.js"></script>
+<script>
+(function(){
+"use strict";
+
+/* ---------- Farcaster mini app ---------- */
+function fcSdk(){
+  var cands = [window.sdk, window.miniappSdk, window.farcasterMiniappSdk,
+    (window.frameSDK && window.frameSDK.sdk), (window.farcaster && window.farcaster.sdk)];
+  for(var i=0;i<cands.length;i++){ if(cands[i] && cands[i].actions) return cands[i]; }
+  return null;
+}
+function fcReady(){
+  var s = fcSdk();
+  if(s && s.actions && s.actions.ready){
+    try{ var r = s.actions.ready(); if(r && r.catch) r.catch(function(){}); }catch(e){}
+  }
+}
+fcReady();
+window.addEventListener("load", fcReady);
+function fcCompose(text){
+  var s = fcSdk();
+  if(s && s.actions && s.actions.composeCast){
+    try{ s.actions.composeCast({text:text}); toast("Opening the Farcaster composer…"); return; }catch(e){}
+  }
+  window.open("https://warpcast.com/~/compose?text=" + encodeURIComponent(text), "_blank", "noopener");
+}
+
+/* ---------- data ---------- */
+var ME = "You";
+var meIsReal = false;
+var PEOPLE = ["Maya","Timur","Priya","Kenji","Aisha","Jonas","Lena","Arman","Sofia","Diego"];
+var CATS = [
+  {id:"helped", label:"🤝 Helped out", cast:"for helping out"},
+  {id:"ontime", label:"⏰ On time", cast:"for showing up right on time"},
+  {id:"intro", label:"👋 Great intro", cast:"for a great intro"},
+  {id:"generous", label:"🎁 Generous", cast:"for being generous"},
+  {id:"fixed", label:"🔧 Fixed it", cast:"for fixing it"},
+  {id:"gear", label:"🎒 Lent gear", cast:"for lending me gear"},
+  {id:"shift", label:"🔄 Covered a shift", cast:"for covering for me"},
+  {id:"tip", label:"💸 On-chain tip", cast:""}
+];
+function catById(id){ for(var i=0;i<CATS.length;i++) if(CATS[i].id===id) return CATS[i]; return CATS[0]; }
+function canonicalName(name){
+  var n = String(name || "").trim().replace(/\s+/g, " ");
+  var lower = n.toLowerCase();
+  var names = allNames();
+  for(var i=0;i<names.length;i++) if(names[i].toLowerCase() === lower) return names[i];
+  return n;
+}
+
+var NOW = Date.now();
+var HOUR_MS = 3600 * 1000;
+var DAY_MS = 24 * HOUR_MS;
+var WEEK_MS = 7 * DAY_MS;
+function isThisWeek(c){ return !!c.ts && (Date.now() - c.ts) <= WEEK_MS; }
+
+var SAMPLE_CREDITS = [
+ {id:1, sample:true, from:"Maya", to:ME, cat:"shift", note:"Took my kitchen duty when my flight landed at 3am.", when:"Tue", ts:NOW - 4*DAY_MS},
+ {id:2, sample:true, from:"Timur", to:"Maya", cat:"helped", note:"Hauling two suitcases and a snowboard up four floors, no complaints.", when:"2h ago", ts:NOW - 2*HOUR_MS},
+ {id:3, sample:true, from:"Priya", to:"Kenji", cat:"fixed", note:"Rebuilt my demo the night before demo day. Actual lifesaver.", when:"4h ago", ts:NOW - 4*HOUR_MS},
+ {id:4, sample:true, from:"Lena", to:"Maya", cat:"intro", note:"Connected me with a Kazakh tutor within a day of asking.", when:"Yesterday", ts:NOW - 26*HOUR_MS},
+ {id:5, sample:true, from:"Kenji", to:"Aisha", cat:"intro", note:"Introduced me to the exact person I needed for my pilot.", when:"Yesterday", ts:NOW - 30*HOUR_MS},
+ {id:6, sample:true, from:"Aisha", to:"Jonas", cat:"ontime", note:"Showed up at 6:55 for a 7:00 airport run. In Astana winter.", when:"Yesterday", ts:NOW - 20*HOUR_MS},
+ {id:7, sample:true, from:"Diego", to:"Sofia", cat:"gear", note:"Lent me a tripod and a power bank for the whole weekend trip.", when:"Mon", ts:NOW - 5*DAY_MS},
+ {id:8, sample:true, from:"Sofia", to:"Maya", cat:"helped", note:"Stayed late to help clean up after the founder dinner.", when:"Mon", ts:NOW - 5*DAY_MS - 2*HOUR_MS},
+ {id:9, sample:true, from:"Arman", to:"Timur", cat:"ontime", note:"First one at the 5K start line, three Saturdays running.", when:"Mon", ts:NOW - 5*DAY_MS - 5*HOUR_MS}
+];
+var STORE_KEY = "ns-kindness-credits:v1";
+function loadCredits(){
+  try{
+    var raw = window.localStorage.getItem(STORE_KEY);
+    if(raw){
+      var parsed = JSON.parse(raw);
+      if(parsed && parsed.length) return parsed;
+    }
+  }catch(e){}
+  return SAMPLE_CREDITS.slice();
+}
+var credits = loadCredits();
+function saveCredits(){
+  try{ window.localStorage.setItem(STORE_KEY, JSON.stringify(credits)); }catch(e){}
+}
+var nextId = credits.reduce(function(m, c){ return Math.max(m, c.id || 0); }, 0) + 1;
+var pickedCat = null;
+var lastGiven = null;
+
+var AV_COLORS = ["#7C5CFC","#0A8A4B","#D97706","#2563EB","#DB2777","#0891B2","#9333EA","#C2410C","#4D7C0F","#B45309"];
+function avatarColor(name){
+  var h = 0; for(var i=0;i<name.length;i++) h = (h*31 + name.charCodeAt(i)) >>> 0;
+  return AV_COLORS[h % AV_COLORS.length];
+}
+function initials(name){
+  if(name === ME && !meIsReal) return "Y";
+  var parts = name.replace(/^@/,"").split(/\s+/);
+  return (parts[0].charAt(0) + (parts[1] ? parts[1].charAt(0) : "")).toUpperCase();
+}
+function esc(s){ return String(s).replace(/[&<>"']/g, function(c){ return {"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]; }); }
+function toast(msg){
+  var t = document.getElementById("toast");
+  t.textContent = msg; t.classList.add("show");
+  clearTimeout(t._h); t._h = setTimeout(function(){ t.classList.remove("show"); }, 2400);
+}
+
+/* ---------- social credit score ---------- */
+var TIERS = [
+  {min:1200, label:"Supreme Kindness Comrade", next:null},
+  {min:1150, label:"Pillar of the Community", next:1200},
+  {min:1100, label:"Model Citizen", next:1150},
+  {min:1050, label:"Good Citizen", next:1100},
+  {min:1000, label:"Certified Decent Human", next:1050}
+];
+function countsFor(name){
+  var r = 0, g = 0;
+  credits.forEach(function(c){ if(c.to === name) r++; if(c.from === name) g++; });
+  return {received:r, given:g};
+}
+function scoreFor(name){
+  var n = countsFor(name);
+  return 1000 + n.received * 50 + n.given * 20;
+}
+function tierFor(score){
+  for(var i=0;i<TIERS.length;i++) if(score >= TIERS[i].min) return TIERS[i];
+  return TIERS[TIERS.length-1];
+}
+function allNames(){
+  var seen = {}, out = [];
+  function add(n){ if(n && !seen[n]){ seen[n]=true; out.push(n); } }
+  add(ME);
+  PEOPLE.forEach(function(p){ add(p); });
+  credits.forEach(function(c){ add(c.from); add(c.to); });
+  return out;
+}
+
+/* ---------- render ---------- */
+function creditHtml(c){
+  var cat = catById(c.cat);
+  var mine = (c.from === ME || c.to === ME);
+  var h = '<article class="credit' + (mine ? " mine" : "") + '" id="credit-' + c.id + '">';
+  h += '<div class="who-line"><span class="avatar" style="background:' + avatarColor(c.from) + '">' + esc(initials(c.from)) + '</span>' +
+       '<span class="who-text"><b>' + esc(c.from) + '</b> thanked <b>' + esc(c.to) + '</b></span>' +
+       '<span class="coin-badge" aria-hidden="true">♥</span></div>';
+  h += '<span class="cat">' + esc(cat.label) + '</span>';
+  if(c.note) h += '<p class="note-text">“' + esc(c.note) + '”</p>';
+  h += '<p class="meta"><span>' + esc(c.when) + '</span><span title="Social Credit Score">★ ' + esc(c.to) + ': ' + scoreFor(c.to) + '</span>' + (c.sample ? '<span class="sample-tag">Sample</span>' : '');
+  if(c.tx) h += '<a class="tx-link" href="https://basescan.org/tx/' + esc(c.tx) + '" target="_blank" rel="noopener">View on Basescan ↗</a>';
+  if(c.cat !== "tip" && c.from === ME) h += '<button class="cast-btn" data-cast-gave="' + c.id + '">Cast it</button>';
+  if(c.cat !== "tip" && c.to === ME) h += '<button class="cast-btn" data-cast-got="' + c.id + '">Share the thanks</button>';
+  h += '</p></article>';
+  return h;
+}
+
+function render(){
+  var received = credits.filter(function(c){ return c.to === ME; }).length;
+  var given = credits.filter(function(c){ return c.from === ME; });
+  document.getElementById("statReceived").textContent = received;
+  document.getElementById("statGiven").textContent = given.length;
+  document.getElementById("statWeek").textContent = given.filter(isThisWeek).length;
+
+  var myScore = scoreFor(ME);
+  var myTier = tierFor(myScore);
+  var myScoreEl = document.getElementById("myScore");
+  if(myScoreEl) myScoreEl.textContent = myScore;
+  var myDeltaEl = document.getElementById("myDelta");
+  if(myDeltaEl) myDeltaEl.textContent = "+" + (myScore - 1000) + " above base";
+  var myTierEl = document.getElementById("myTier");
+  if(myTierEl) myTierEl.textContent = myTier.label;
+  var myBarEl = document.getElementById("myScoreBar");
+  var myNextEl = document.getElementById("myNext");
+  if(myTier.next){
+    var prevMin = myTier.min;
+    var pct = Math.max(8, Math.min(100, Math.round(((myScore - prevMin) / (myTier.next - prevMin)) * 100)));
+    if(myBarEl) myBarEl.style.width = pct + "%";
+    var need = myTier.next - myScore;
+    var nextTier = tierFor(myTier.next);
+    if(myNextEl) myNextEl.textContent = need + " points to " + nextTier.label + " — that's " + (need <= 50 ? "one thank received" : Math.ceil(need/50) + " thanks received") + ".";
+  } else {
+    if(myBarEl) myBarEl.style.width = "100%";
+    if(myNextEl) myNextEl.textContent = "Top rank reached. Maximum kindness achieved. There is nowhere higher to go.";
+  }
+
+  var standings = allNames().map(function(name){
+    var n = countsFor(name);
+    return {name:name, score:scoreFor(name), received:n.received, given:n.given, tier:tierFor(scoreFor(name)).label};
+  }).sort(function(a,b){ return b.score - a.score || b.received - a.received || b.given - a.given; }).slice(0,8);
+  var standingsEl = document.getElementById("standingsList");
+  if(standingsEl){
+    standingsEl.innerHTML = standings.map(function(s, idx){
+      var label = (s.name === ME && !meIsReal) ? "You" : s.name;
+      return '<div class="standing-row"><span class="rank' + (idx < 3 ? " top" : "") + '">' + (idx+1) + '</span>' +
+        '<span class="avatar" style="background:' + avatarColor(s.name) + '">' + esc(initials(s.name)) + '</span>' +
+        '<span class="standing-main"><b>' + esc(label) + '</b><span>' + esc(s.tier) + ' · ' + s.received + ' received · ' + s.given + ' given</span></span>' +
+        '<span class="standing-score"><b>' + s.score + '</b><span>credit score</span></span></div>';
+    }).join("");
+  }
+
+  var counts = {};
+  credits.forEach(function(c){ if(!c.sample && isThisWeek(c)) counts[c.to] = (counts[c.to] || 0) + 1; });
+  var top = Object.keys(counts).map(function(k){ return {name:k, n:counts[k]}; })
+    .sort(function(a,b){ return b.n - a.n; }).slice(0,3);
+  document.getElementById("thankedRow").innerHTML = top.length
+    ? top.map(function(t){ return '<span class="who">' + esc(t.name) + ' <b>×' + t.n + '</b></span>'; }).join("")
+    : '<span class="who">Nobody yet — be the first to thank someone</span>';
+
+  document.getElementById("feedCount").textContent = credits.length + (credits.length === 1 ? " credit" : " credits");
+  var feed = document.getElementById("feed");
+  feed.innerHTML = credits.length ? credits.map(creditHtml).join("") : '<div class="empty">No kindness yet. Fix that above — it takes ten seconds.</div>';
+  feed.querySelectorAll("[data-cast-gave]").forEach(function(btn){
+    btn.addEventListener("click", function(){ castGave(parseInt(btn.getAttribute("data-cast-gave"), 10)); });
+  });
+  feed.querySelectorAll("[data-cast-got]").forEach(function(btn){
+    btn.addEventListener("click", function(){ castGot(parseInt(btn.getAttribute("data-cast-got"), 10)); });
+  });
+}
+
+function castGave(id){
+  var c = credits.filter(function(x){ return x.id === id; })[0];
+  if(!c) return;
+  var cat = catById(c.cat);
+  var text = "Just gave a kindness credit to " + c.to + " " + cat.cast + " ♥ +50 Social Credit" +
+    (c.note ? "\n“" + c.note + "”" : "") +
+    "\nTheir score is now " + scoreFor(c.to) + " (" + tierFor(scoreFor(c.to)).label + ")." +
+    "\n\nNS Kindness Credits — it only goes up, it's only for nice things.";
+  fcCompose(text);
+}
+function castGot(id){
+  var c = credits.filter(function(x){ return x.id === id; })[0];
+  if(!c) return;
+  var cat = catById(c.cat);
+  var text = "Got thanked ♥ " + c.from + " gave me a kindness credit " + cat.cast +
+    " on NS Kindness Credits" + (c.note ? " — “" + c.note + "”" : "") +
+    "\nMy Social Credit Score™ is now " + scoreFor(ME) + " — " + tierFor(scoreFor(ME)).label + "." +
+    "\n\nThe score that only goes up.";
+  fcCompose(text);
+}
+
+/* ---------- form ---------- */
+var peopleChips = document.getElementById("peopleChips");
+peopleChips.innerHTML = PEOPLE.map(function(p){
+  return '<button type="button" class="chip" data-person="' + esc(p) + '" aria-pressed="false">' + esc(p) + '</button>';
+}).join("");
+peopleChips.querySelectorAll("[data-person]").forEach(function(btn){
+  btn.addEventListener("click", function(){
+    document.getElementById("fWho").value = btn.getAttribute("data-person");
+    peopleChips.querySelectorAll(".chip").forEach(function(b){ b.setAttribute("aria-pressed", b === btn ? "true" : "false"); });
+  });
+});
+document.getElementById("fWho").addEventListener("input", function(){
+  var v = this.value.trim().toLowerCase();
+  peopleChips.querySelectorAll(".chip").forEach(function(b){
+    b.setAttribute("aria-pressed", v.length > 0 && b.getAttribute("data-person").toLowerCase() === v ? "true" : "false");
+  });
+});
+
+var catChips = document.getElementById("catChips");
+catChips.innerHTML = CATS.filter(function(c){ return c.id !== "tip"; }).map(function(c){
+  return '<button type="button" class="chip" data-cat="' + c.id + '" aria-pressed="false">' + esc(c.label) + '</button>';
+}).join("");
+catChips.querySelectorAll("[data-cat]").forEach(function(btn){
+  btn.addEventListener("click", function(){
+    pickedCat = btn.getAttribute("data-cat");
+    catChips.querySelectorAll(".chip").forEach(function(b){ b.setAttribute("aria-pressed", b === btn ? "true" : "false"); });
+  });
+});
+
+document.getElementById("giveForm").addEventListener("submit", function(e){
+  e.preventDefault();
+  var err = document.getElementById("formErr");
+  err.classList.remove("show");
+  var who = canonicalName(document.getElementById("fWho").value);
+  var note = document.getElementById("fNote").value.trim();
+  if(who.length < 2){
+    err.textContent = "Who did the kind thing? Add a name or @handle first.";
+    err.classList.add("show"); return;
+  }
+  if(who.toLowerCase() === "you" || who.toLowerCase() === "me" || who.toLowerCase() === "@you" || who.toLowerCase() === ME.toLowerCase()){
+    err.textContent = "Nice try — you can't thank yourself. That's the one rule.";
+    err.classList.add("show"); return;
+  }
+  if(!pickedCat){
+    err.textContent = "Tap what they did — helped out, on time, a great intro…";
+    err.classList.add("show"); return;
+  }
+  var c = { id: nextId++, sample:false, from:ME, to:who, cat:pickedCat, note:note, when:"just now", ts:Date.now() };
+  credits.unshift(c);
+  saveCredits();
+  lastGiven = c;
+  document.getElementById("fWho").value = "";
+  document.getElementById("fNote").value = "";
+  pickedCat = null;
+  catChips.querySelectorAll(".chip").forEach(function(b){ b.setAttribute("aria-pressed", "false"); });
+  peopleChips.querySelectorAll(".chip").forEach(function(b){ b.setAttribute("aria-pressed", "false"); });
+  render();
+  document.getElementById("shareText").textContent = "Credit sent to " + who + " ♥ Their Social Credit Score™ just went up +50 to " + scoreFor(who) + ". Cast it so they see it twice?";
+  document.getElementById("shareRow").classList.add("show");
+  toast("Kindness credit sent to " + who + " ♥ +50 Social Credit");
+  var el = document.getElementById("credit-" + c.id);
+  if(el) el.scrollIntoView({behavior:"smooth", block:"center"});
+});
+
+document.getElementById("shareBtn").addEventListener("click", function(){
+  if(lastGiven) castGave(lastGiven.id);
+});
+
+/* ---------- on-chain tips (Base) ---------- */
+var BASE_CHAIN_ID = "0x2105";
+var USDC_BASE = "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913";
+var ethProvider = null;
+var walletAccount = null;
+var tipToken = "USDC";
+var tipPreset = "5";
+
+var tipToggle = document.getElementById("tipToggle");
+var tipBody = document.getElementById("tipBody");
+var walletBtn = document.getElementById("walletBtn");
+var walletAddrEl = document.getElementById("walletAddr");
+var tipStatusEl = document.getElementById("tipStatus");
+var tipSendBtn = document.getElementById("tipSend");
+var tipAddrInput = document.getElementById("tipAddr");
+var tipAmtInput = document.getElementById("tipAmt");
+
+function tipStatus(msg, isErr){
+  tipStatusEl.innerHTML = msg;
+  tipStatusEl.classList.add("show");
+  tipStatusEl.classList.toggle("err", !!isErr);
+}
+function shortAddr(a){ return a.slice(0, 6) + "…" + a.slice(-4); }
+function updateWalletUi(){
+  if(walletAccount){
+    walletBtn.textContent = "Wallet connected";
+    walletAddrEl.textContent = shortAddr(walletAccount);
+  } else {
+    walletBtn.textContent = "Connect wallet";
+    walletAddrEl.textContent = "";
+  }
+}
+function getProvider(){
+  if(ethProvider) return Promise.resolve(ethProvider);
+  var s = fcSdk();
+  if(s && s.wallet && s.wallet.getEthereumProvider){
+    return s.wallet.getEthereumProvider().then(function(p){
+      ethProvider = p || window.ethereum || null;
+      return ethProvider;
+    }).catch(function(){
+      ethProvider = window.ethereum || null;
+      return ethProvider;
+    });
+  }
+  ethProvider = window.ethereum || null;
+  return Promise.resolve(ethProvider);
+}
+function noWallet(){
+  tipStatus("No wallet found. Open this app inside Farcaster to tip from your Farcaster wallet, or open it in a browser with a wallet like MetaMask, Coinbase Wallet, or Rabby.", true);
+}
+function connectWallet(){
+  return getProvider().then(function(p){
+    if(!p){ noWallet(); return null; }
+    return p.request({method:"eth_requestAccounts"}).then(function(accs){
+      if(accs && accs.length){ walletAccount = accs[0]; updateWalletUi(); return p; }
+      tipStatus("Your wallet didn't share an account, so no tip can be sent.", true);
+      return null;
+    }).catch(function(){
+      tipStatus("Wallet connection was declined — nothing was sent.", true);
+      return null;
+    });
+  });
+}
+function ensureBase(p){
+  return p.request({method:"eth_chainId"}).then(function(id){
+    if(id === BASE_CHAIN_ID) return true;
+    return p.request({method:"wallet_switchEthereumChain", params:[{chainId:BASE_CHAIN_ID}]}).then(function(){ return true; })
+    .catch(function(e){
+      if(e && e.code === 4902){
+        return p.request({method:"wallet_addEthereumChain", params:[{
+          chainId:BASE_CHAIN_ID, chainName:"Base",
+          nativeCurrency:{name:"Ether", symbol:"ETH", decimals:18},
+          rpcUrls:["https://mainnet.base.org"], blockExplorerUrls:["https://basescan.org"]
+        }]}).then(function(){ return true; });
+      }
+      throw e;
+    });
+  });
+}
+function toUnits(str, decimals){
+  var parts = str.split(".");
+  var whole = parts[0] === "" ? "0" : parts[0];
+  var frac = parts[1] || "";
+  if(frac.length > decimals) frac = frac.substring(0, decimals);
+  while(frac.length < decimals) frac += "0";
+  return BigInt(whole) * BigInt(Math.pow(10, decimals)) + BigInt(frac === "" ? "0" : frac);
+}
+function pad64(hex){ while(hex.length < 64) hex = "0" + hex; return hex; }
+
+tipToggle.addEventListener("click", function(){
+  if(tipBody.hasAttribute("hidden")){
+    tipBody.removeAttribute("hidden");
+    tipToggle.setAttribute("aria-expanded", "true");
+    getProvider().then(function(p){
+      if(!p) return;
+      p.request({method:"eth_accounts"}).then(function(accs){
+        if(accs && accs.length){ walletAccount = accs[0]; updateWalletUi(); }
+      }).catch(function(){});
+    });
+  } else {
+    tipBody.setAttribute("hidden", "");
+    tipToggle.setAttribute("aria-expanded", "false");
+  }
+});
+walletBtn.addEventListener("click", function(){ if(!walletAccount) connectWallet(); });
+
+var tokenChips = document.getElementById("tokenChips");
+tokenChips.innerHTML = ["USDC", "ETH"].map(function(t){
+  return '<button type="button" class="chip" data-token="' + t + '" aria-pressed="' + (t === tipToken ? "true" : "false") + '">' + t + '</button>';
+}).join("");
+var amtChips = document.getElementById("amtChips");
+function renderAmtChips(){
+  var presets = tipToken === "USDC" ? ["1", "5", "10"] : ["0.001", "0.005", "0.01"];
+  if(presets.indexOf(tipPreset) === -1) tipPreset = presets[1];
+  amtChips.innerHTML = presets.map(function(a){
+    return '<button type="button" class="chip" data-amt="' + a + '" aria-pressed="' + (a === tipPreset ? "true" : "false") + '">' + a + " " + tipToken + '</button>';
+  }).join("");
+  amtChips.querySelectorAll("[data-amt]").forEach(function(btn){
+    btn.addEventListener("click", function(){
+      tipPreset = btn.getAttribute("data-amt");
+      tipAmtInput.value = "";
+      amtChips.querySelectorAll(".chip").forEach(function(b){ b.setAttribute("aria-pressed", b === btn ? "true" : "false"); });
+    });
+  });
+}
+tokenChips.querySelectorAll("[data-token]").forEach(function(btn){
+  btn.addEventListener("click", function(){
+    tipToken = btn.getAttribute("data-token");
+    tokenChips.querySelectorAll(".chip").forEach(function(b){ b.setAttribute("aria-pressed", b === btn ? "true" : "false"); });
+    renderAmtChips();
+  });
+});
+renderAmtChips();
+tipAmtInput.addEventListener("input", function(){
+  if(this.value.trim()) amtChips.querySelectorAll(".chip").forEach(function(b){ b.setAttribute("aria-pressed", "false"); });
+});
+[tipAddrInput, tipAmtInput].forEach(function(inp){
+  inp.addEventListener("keydown", function(e){ if(e.key === "Enter") e.preventDefault(); });
+});
+
+function watchReceipt(p, hash, onConfirmed, onFailed){
+  var tries = 0;
+  var iv = setInterval(function(){
+    tries++;
+    p.request({method:"eth_getTransactionReceipt", params:[hash]}).then(function(r){
+      if(r){
+        clearInterval(iv);
+        if(r.status === "0x1"){ onConfirmed(); }
+        else { onFailed(); }
+      } else if(tries > 24){
+        clearInterval(iv);
+        tipStatus("Still waiting for confirmation on Base — the tip was submitted but hasn't confirmed yet, so the credit hasn't counted. Check it on <a href=\"https://basescan.org/tx/" + hash + "\" target=\"_blank\" rel=\"noopener\">Basescan</a>.");
+      }
+    }).catch(function(){ if(tries > 24) clearInterval(iv); });
+  }, 2500);
+}
+
+function sendTip(){
+  var addr = tipAddrInput.value.trim();
+  var amtStr = tipAmtInput.value.trim() || tipPreset;
+  if(!/^0x[0-9a-fA-F]{40}$/.test(addr)){
+    tipStatus("That doesn't look like a wallet address — it starts with 0x and is 42 characters long. Ask them for their Base address and paste it in.", true);
+    return;
+  }
+  if(walletAccount && addr.toLowerCase() === walletAccount.toLowerCase()){
+    tipStatus("That's your own wallet address — tipping yourself doesn't count.", true);
+    return;
+  }
+  if(!/^\d+(\.\d+)?$/.test(amtStr) || parseFloat(amtStr) <= 0){
+    tipStatus("Pick an amount or type a custom one first.", true);
+    return;
+  }
+  tipSendBtn.disabled = true;
+  tipStatus("Opening your wallet — confirm the tip there. Nothing moves until you approve it.");
+  var ready = walletAccount ? getProvider() : connectWallet();
+  ready.then(function(p){
+    if(!p || !walletAccount){ tipSendBtn.disabled = false; return; }
+    ensureBase(p).then(function(){
+      var tx;
+      if(tipToken === "ETH"){
+        tx = {from:walletAccount, to:addr, value:"0x" + toUnits(amtStr, 18).toString(16)};
+      } else {
+        var data = "0xa9059cbb" + pad64(addr.toLowerCase().replace("0x", "")) + pad64(toUnits(amtStr, 6).toString(16));
+        tx = {from:walletAccount, to:USDC_BASE, data:data, value:"0x0"};
+      }
+      return p.request({method:"eth_sendTransaction", params:[tx]});
+    }).then(function(hash){
+      tipSendBtn.disabled = false;
+      if(!hash) return;
+      var whoName = canonicalName(document.getElementById("fWho").value) || shortAddr(addr);
+      tipStatus("Tip submitted — waiting for it to confirm on Base before the credit counts. <a href=\"https://basescan.org/tx/" + hash + "\" target=\"_blank\" rel=\"noopener\">View on Basescan</a>");
+      toast("Tip submitted — waiting for confirmation");
+      watchReceipt(p, hash, function(){
+        credits.unshift({id:nextId++, sample:false, from:ME, to:whoName, cat:"tip",
+          note:"Sent " + amtStr + " " + tipToken + " on Base to " + shortAddr(addr) + ".",
+          when:"just now", ts:Date.now(), tx:hash});
+        saveCredits();
+        render();
+        tipStatus("Tip confirmed on Base ✓ " + amtStr + " " + tipToken + " sent, and the kindness credit counted. <a href=\"https://basescan.org/tx/" + hash + "\" target=\"_blank\" rel=\"noopener\">View on Basescan</a>");
+        toast("Tip confirmed: " + amtStr + " " + tipToken + " ♥");
+      }, function(){
+        tipStatus("The transaction landed on-chain but failed, so no funds moved and no credit was given. Details on <a href=\"https://basescan.org/tx/" + hash + "\" target=\"_blank\" rel=\"noopener\">Basescan</a>.", true);
+      });
+    }).catch(function(e){
+      tipSendBtn.disabled = false;
+      tipStatus(e && e.code === 4001
+        ? "You declined the transaction in your wallet — no tip was sent."
+        : "The tip didn't go through. Check your wallet balance and that you're on Base, then try again.", true);
+    });
+  });
+}
+tipSendBtn.addEventListener("click", sendTip);
+
+/* ---------- Farcaster identity ---------- */
+function fcLoadIdentity(){
+  var s = fcSdk();
+  if(!s || !s.context) return;
+  function apply(ctx){
+    var u = ctx && ctx.user;
+    if(!u) return;
+    var name = String(u.displayName || u.username || "").trim();
+    if(!name || name === ME) return;
+    var old = ME;
+    ME = name;
+    meIsReal = true;
+    credits.forEach(function(c){ if(c.from === old) c.from = name; if(c.to === old) c.to = name; });
+    saveCredits();
+    render();
+  }
+  try{
+    var c = s.context;
+    if(c && typeof c.then === "function") c.then(apply).catch(function(){});
+    else apply(c);
+  }catch(e){}
+}
+window.addEventListener("load", fcLoadIdentity);
+fcLoadIdentity();
+
+render();
+})();
+</script>
+</body>
+</html>
