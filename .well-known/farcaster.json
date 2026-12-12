@@ -1,0 +1,15 @@
+{
+  "frame": {
+    "name": "NS Kindness Credits",
+    "version": "1",
+    "iconUrl": "https://ns-kindness-credits.vercel.app/assets/embed.webp",
+    "homeUrl": "https://ns-kindness-credits.vercel.app",
+    "imageUrl": "https://ns-kindness-credits.vercel.app/assets/embed.webp",
+    "splashImageUrl": "https://ns-kindness-credits.vercel.app/assets/embed.webp",
+    "splashBackgroundColor": "#7C5CFC",
+    "webhookUrl": "https://ns-kindness-credits.vercel.app/api/webhook",
+    "subtitle": "Credits only go up.",
+    "description": "Network School members give each other kindness credits; credits only go up.",
+    "primaryCategory": "social"
+  }
+}
