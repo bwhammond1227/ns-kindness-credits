@@ -1,9 +1,0 @@
-{
-  "redirects": [
-    {
-      "source": "/assets/embed.webp",
-      "destination": "https://placehold.co/1200x630/7C5CFC/FFFFFF/webp?text=Kindness%20Credits",
-      "permanent": false
-    }
-  ]
-}
