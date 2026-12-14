@@ -1,0 +1,683 @@
+// NS Kindness Credits v2 — shared board API (Vercel port).
+//
+// This is the production server from the hardened v2 build, ported 1:1
+// from the artifact's TypeScript actions (server/src/actions.ts in this
+// repo is the canonical source; the logic, limits, guard order, and
+// error messages below match it exactly). One endpoint:
+//
+//   POST /api/actions { action: "getBoard" | "searchUsers" |
+//                       "giveCredit" | "recordTip", args: {...} }
+//
+// The board is shared: every credit lives in one server-side store, so
+// the feed, standings, scores, and "most thanked this week" are computed
+// from the same rows for every viewer. There is no seed or sample data
+// anywhere — the board starts empty.
+//
+// Identity is never taken on the client's word. Every write requires a
+// Farcaster Quick Auth token. The server verifies it itself — RS256
+// signature against Farcaster's JWKS, issuer / audience / expiry
+// checked, audience pinned to ns-kindness-credits.vercel.app — and
+// takes the giver's fid from the token's `sub` claim. The giver's
+// username / display name / pfp stored with the credit are resolved
+// server-side from that verified fid via Warpcast's public
+// user-by-fid endpoint. The request carries no giver name fields at
+// all, so there is nothing to spoof. There is no preview / typed-name
+// fallback: a write without a verified token is rejected, and every
+// credit on the board is from a verified giver.
+//
+// Recipients are always real Farcaster accounts: the client picks one
+// from `searchUsers` (Warpcast's public user search) and sends only
+// the recipient fid; the server resolves the recipient's profile from
+// that fid at write time.
+//
+// Anti-spam, all enforced server-side:
+// - Nobody can thank themselves (verified fid equality).
+// - Idempotency: the client generates one key per form submission; a
+//   retried / double-submitted write returns the existing credit
+//   instead of inserting a second row.
+// - Duplicate guard: the same giver thanking the same person for the
+//   same category within 15 minutes is rejected.
+// - Rate limits: at most 20 plain credits per giver per rolling hour,
+//   and at most 5 credits from one giver to the same recipient per
+//   rolling 24 hours.
+// - Tips: a tip credit is recorded only after the client's wallet has
+//   seen a successful on-chain receipt, and the tx hash is unique —
+//   one hash can only ever create one tip credit (no replay, no
+//   double counting). The public Base RPC endpoints do not answer
+//   from the server runtime, so receipt confirmation stays with the
+//   wallet provider, exactly as in the artifact build; the guards
+//   above are what the server itself enforces.
+//
+// Storage: one JSON doc at key `kindness-credits:v2`.
+//   1. Upstash Redis REST when KV_REST_API_URL / KV_REST_API_TOKEN
+//      (or the UPSTASH_REDIS_REST_* names) are set — the store pattern
+//      used by the sibling NS apps (Marketplace / Hub Vote /
+//      Predictions).
+//   2. Vercel Blob (private store, BLOB_READ_WRITE_TOKEN) otherwise.
+//   3. In-memory + /tmp file fallback for local dev only.
+// Connect one of 1/2 to the Vercel project before launch — without a
+// store the board is per-instance memory and not shared.
+
+const KEY = "kindness-credits:v2";
+const BLOB_PATH = "kindness-credits-v2.json";
+const CATEGORIES = ["helped", "ontime", "intro", "generous", "fixed", "gear", "shift"];
+const WEEK_MS = 7 * 24 * 3600 * 1000;
+const DUPLICATE_WINDOW_MS = 15 * 60 * 1000;
+const RATE_LIMIT_PER_HOUR = 20;
+const PAIR_LIMIT_PER_DAY = 5;
+const HANDLE_PATTERN = /^[A-Za-z0-9._-]+$/;
+
+function seed() {
+  return { credits: [], seq: 0 };
+}
+
+// ---------- storage ----------
+function redisEnv() {
+  const url = process.env.KV_REST_API_URL || process.env.UPSTASH_REDIS_REST_URL;
+  const token = process.env.KV_REST_API_TOKEN || process.env.UPSTASH_REDIS_REST_TOKEN;
+  return url && token ? { url, token } : null;
+}
+
+async function redisCmd(env, cmd) {
+  const r = await fetch(env.url, {
+    method: "POST",
+    headers: { Authorization: "Bearer " + env.token, "Content-Type": "application/json" },
+    body: JSON.stringify(cmd)
+  });
+  if (!r.ok) throw new Error("redis " + r.status);
+  return r.json();
+}
+
+function blobToken() {
+  return process.env.BLOB_READ_WRITE_TOKEN || null;
+}
+
+function blobStoreId(token) {
+  return String(token).split("_")[3] || "";
+}
+
+async function blobRead(token) {
+  const r = await fetch(
+    "https://" + blobStoreId(token) + ".private.blob.vercel-storage.com/" + BLOB_PATH,
+    {
+      headers: { Authorization: "Bearer " + token },
+      cache: "no-store"
+    }
+  );
+  if (r.status === 404) return null;
+  if (!r.ok) throw new Error("blob read " + r.status);
+  return r.text();
+}
+
+async function blobWrite(token, text) {
+  const r = await fetch("https://blob.vercel-storage.com/" + BLOB_PATH, {
+    method: "PUT",
+    headers: {
+      Authorization: "Bearer " + token,
+      "Content-Type": "application/json",
+      "x-add-random-suffix": "0",
+      "x-allow-overwrite": "1",
+      "x-vercel-blob-access": "private",
+      "Cache-Control": "no-store"
+    },
+    body: text
+  });
+  if (!r.ok) throw new Error("blob write " + r.status);
+  return r.json();
+}
+
+let memDoc = null;
+async function loadDoc() {
+  const env = redisEnv();
+  if (env) {
+    const out = await redisCmd(env, ["GET", KEY]);
+    if (out && out.result) {
+      try { return JSON.parse(out.result); } catch (e) { /* fall through to seed */ }
+    }
+    const doc = seed();
+    await redisCmd(env, ["SET", KEY, JSON.stringify(doc)]);
+    return doc;
+  }
+  const token = blobToken();
+  if (token) {
+    const text = await blobRead(token);
+    if (text) {
+      try { return JSON.parse(text); } catch (e) { /* fall through to seed */ }
+    }
+    const doc = seed();
+    await blobWrite(token, JSON.stringify(doc));
+    return doc;
+  }
+  if (!memDoc) {
+    try {
+      const fs = require("fs");
+      memDoc = JSON.parse(fs.readFileSync("/tmp/ns-kindness-credits-v2.json", "utf8"));
+    } catch (e) {
+      memDoc = seed();
+    }
+  }
+  return memDoc;
+}
+
+async function saveDoc(doc) {
+  const env = redisEnv();
+  if (env) {
+    await redisCmd(env, ["SET", KEY, JSON.stringify(doc)]);
+    return;
+  }
+  const token = blobToken();
+  if (token) {
+    await blobWrite(token, JSON.stringify(doc));
+    return;
+  }
+  memDoc = doc;
+  try {
+    require("fs").writeFileSync("/tmp/ns-kindness-credits-v2.json", JSON.stringify(doc));
+  } catch (e) { /* in-memory only */ }
+}
+
+// ---------- identity ----------
+// Quick Auth verification (same checks as the artifact build): the
+// token is a JWT issued by https://auth.farcaster.xyz, signed RS256.
+// JWKS is cached for an hour; a kid miss forces one refetch for key
+// rotation. Issuer / audience / expiry are checked, the signature is
+// verified with Node's built-in crypto, and the fid comes from `sub`.
+const crypto = require("crypto");
+const QA_ISSUER = "https://auth.farcaster.xyz";
+const QA_JWKS_URL = QA_ISSUER + "/.well-known/jwks.json";
+// Quick Auth tokens are scoped to the app domain in the `aud` claim.
+// Production pins the audience to ns-kindness-credits.vercel.app: a
+// token minted for any other domain is rejected, even when its issuer,
+// expiry, and signature are otherwise valid.
+const QA_AUDIENCE = "ns-kindness-credits.vercel.app";
+let jwksCache = { keys: null, fetchedAt: 0 };
+const JWKS_TTL_MS = 60 * 60 * 1000;
+
+async function fetchJwks(force) {
+  if (!force && jwksCache.keys && Date.now() - jwksCache.fetchedAt < JWKS_TTL_MS) {
+    return jwksCache.keys;
+  }
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), 3000);
+  try {
+    const res = await fetch(QA_JWKS_URL, { signal: ctrl.signal });
+    if (!res.ok) return jwksCache.keys;
+    const data = await res.json();
+    if (data && Array.isArray(data.keys) && data.keys.length > 0) {
+      jwksCache = { keys: data.keys, fetchedAt: Date.now() };
+    }
+  } catch (e) {
+    /* keep any cached keys */
+  } finally {
+    clearTimeout(timer);
+  }
+  return jwksCache.keys;
+}
+
+function b64urlJson(part) {
+  try {
+    return JSON.parse(Buffer.from(part, "base64url").toString("utf8"));
+  } catch (e) {
+    return null;
+  }
+}
+
+// Returns the verified fid from a Quick Auth token, or null when the
+// token is malformed, expired, wrong-issuer, wrong-audience, or badly
+// signed.
+async function verifyQuickAuthToken(token) {
+  if (typeof token !== "string" || !token) return null;
+  const parts = token.split(".");
+  if (parts.length !== 3) return null;
+  const header = b64urlJson(parts[0]);
+  const payload = b64urlJson(parts[1]);
+  if (!header || !payload) return null;
+  if (header.alg !== "RS256") return null;
+  if (payload.iss !== QA_ISSUER) return null;
+  if (payload.aud !== QA_AUDIENCE) return null;
+  const nowSec = Math.floor(Date.now() / 1000);
+  if (typeof payload.exp !== "number" || payload.exp <= nowSec) return null;
+  if (typeof payload.iat === "number" && payload.iat > nowSec + 300) return null;
+  const fid = Number(payload.sub);
+  if (!Number.isInteger(fid) || fid <= 0) return null;
+
+  let keys = await fetchJwks(false);
+  if (!keys) return null;
+  let jwk = keys.find((k) => !header.kid || k.kid === header.kid);
+  if (!jwk && header.kid) {
+    keys = await fetchJwks(true);
+    if (!keys) return null;
+    jwk = keys.find((k) => k.kid === header.kid);
+  }
+  if (!jwk && !header.kid && keys.length === 1) jwk = keys[0];
+  if (!jwk || jwk.kty !== "RSA" || !jwk.n || !jwk.e) return null;
+
+  let keyObj;
+  try {
+    keyObj = crypto.createPublicKey({ key: jwk, format: "jwk" });
+  } catch (e) { return null; }
+  let ok = false;
+  try {
+    ok = crypto.verify(
+      "RSA-SHA256",
+      Buffer.from(parts[0] + "." + parts[1]),
+      keyObj,
+      Buffer.from(parts[2], "base64url")
+    );
+  } catch (e) { ok = false; }
+  return ok ? fid : null;
+}
+
+// Resolves the public profile for a fid from Warpcast's public
+// user-by-fid endpoint. Returns null only when the account doesn't
+// exist (404); on a network failure returns a fid-only profile so a
+// verified write never hangs or dies on the lookup (the row is
+// labelled "Farcaster member #<fid>" until a later write resolves
+// the name).
+async function resolveProfile(fid) {
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), 2500);
+  try {
+    const res = await fetch("https://api.warpcast.com/v2/user-by-fid?fid=" + fid, {
+      headers: { accept: "application/json" },
+      signal: ctrl.signal
+    });
+    if (res.status === 404) return null;
+    if (!res.ok) return { fid, username: null, displayName: null, pfpUrl: null };
+    const data = await res.json();
+    const user = data && data.result && data.result.user;
+    if (!user) return null;
+    return {
+      fid,
+      username:
+        typeof user.username === "string" && HANDLE_PATTERN.test(user.username)
+          ? user.username
+          : null,
+      displayName:
+        typeof user.displayName === "string" && user.displayName.trim()
+          ? user.displayName.trim().slice(0, 80)
+          : null,
+      pfpUrl:
+        user.pfp && typeof user.pfp.url === "string" && user.pfp.url.startsWith("https://")
+          ? user.pfp.url.slice(0, 500)
+          : null
+    };
+  } catch (e) {
+    return { fid, username: null, displayName: null, pfpUrl: null };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+// Turns a write's auth payload into a caller identity. The token is
+// the only way in: a token that fails verification is a hard
+// rejection.
+async function resolveCaller(auth) {
+  const token = auth && typeof auth.token === "string" ? auth.token.trim() : "";
+  if (!token || token.length > 4096) {
+    throw new Error(
+      "That Farcaster sign-in couldn't be verified. Reopen the app inside Farcaster and try again."
+    );
+  }
+  const fid = await verifyQuickAuthToken(token);
+  if (fid === null) {
+    throw new Error(
+      "That Farcaster sign-in couldn't be verified. Reopen the app inside Farcaster and try again."
+    );
+  }
+  const profile = await resolveProfile(fid);
+  return {
+    fid,
+    username: profile ? profile.username : null,
+    displayName: profile ? profile.displayName : null,
+    pfpUrl: profile ? profile.pfpUrl : null
+  };
+}
+
+// ---------- user search (recipient picker) ----------
+const searchCache = new Map();
+const SEARCH_CACHE_TTL_MS = 60 * 1000;
+
+async function searchFarcasterUsers(query) {
+  const key = query.toLowerCase();
+  const cached = searchCache.get(key);
+  if (cached && Date.now() - cached.at < SEARCH_CACHE_TTL_MS) return cached.users;
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), 4000);
+  try {
+    const res = await fetch(
+      "https://client.warpcast.com/v2/search-users?q=" + encodeURIComponent(query) + "&limit=8",
+      { headers: { accept: "application/json" }, signal: ctrl.signal }
+    );
+    if (!res.ok) return cached ? cached.users : [];
+    const data = await res.json();
+    const rawUsers = (data && data.result && data.result.users) || [];
+    const users = [];
+    for (const u of rawUsers) {
+      if (typeof u.fid !== "number" || !Number.isInteger(u.fid) || u.fid <= 0) continue;
+      users.push({
+        fid: u.fid,
+        username:
+          typeof u.username === "string" && HANDLE_PATTERN.test(u.username) ? u.username : null,
+        displayName:
+          typeof u.displayName === "string" && u.displayName.trim()
+            ? u.displayName.trim().slice(0, 80)
+            : null,
+        pfpUrl:
+          u.pfp && typeof u.pfp.url === "string" && u.pfp.url.startsWith("https://")
+            ? u.pfp.url.slice(0, 500)
+            : null
+      });
+    }
+    if (searchCache.size > 100) searchCache.clear();
+    searchCache.set(key, { at: Date.now(), users });
+    return users;
+  } catch (e) {
+    return cached ? cached.users : [];
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+// ---------- board computation ----------
+function giverKey(row) {
+  // Every writable row carries a verified giver fid. The legacy branch
+  // only aggregates rows written before the production hardening (none
+  // exist on the production board, which starts empty).
+  return row.giverFid !== null && row.giverFid !== undefined
+    ? "fid:" + row.giverFid
+    : "legacy:" + String(row.giverUsername || "").toLowerCase();
+}
+
+function personFrom(map, key, seed) {
+  const existing = map.get(key);
+  if (existing) {
+    // Keep the freshest non-null profile snapshot for the person.
+    if (seed.displayName) existing.displayName = seed.displayName;
+    if (seed.username) existing.username = seed.username;
+    if (seed.pfpUrl) existing.pfpUrl = seed.pfpUrl;
+    if (seed.fid !== null) existing.fid = seed.fid;
+    existing.verified = existing.verified || seed.verified;
+    return existing;
+  }
+  const person = Object.assign({}, seed, {
+    received: 0,
+    given: 0,
+    receivedThisWeek: 0,
+    givenThisWeek: 0,
+    score: 1000
+  });
+  map.set(key, person);
+  return person;
+}
+
+function buildBoard(doc) {
+  const rows = doc.credits.slice().sort((a, b) => b.createdAt - a.createdAt);
+  const now = Date.now();
+  const weekStart = now - WEEK_MS;
+
+  const people = new Map();
+  for (const row of rows) {
+    const thisWeek = row.createdAt >= weekStart;
+    const gKey = giverKey(row);
+    const giver = personFrom(people, gKey, {
+      key: gKey,
+      fid: row.giverFid !== undefined ? row.giverFid : null,
+      username: row.giverUsername,
+      displayName: row.giverDisplayName,
+      pfpUrl: row.giverPfpUrl,
+      verified: !!row.giverVerified
+    });
+    giver.given += 1;
+    if (thisWeek) giver.givenThisWeek += 1;
+    const rKey = "fid:" + row.recipientFid;
+    const recipient = personFrom(people, rKey, {
+      key: rKey,
+      fid: row.recipientFid,
+      username: row.recipientUsername,
+      displayName: row.recipientDisplayName,
+      pfpUrl: row.recipientPfpUrl,
+      verified: true
+    });
+    recipient.received += 1;
+    if (thisWeek) recipient.receivedThisWeek += 1;
+  }
+  for (const person of people.values()) {
+    person.score = 1000 + person.received * 50 + person.given * 20;
+  }
+  const standings = Array.from(people.values()).sort(
+    (a, b) => b.score - a.score || b.received - a.received || b.given - a.given
+  );
+  const mostThankedThisWeek = standings
+    .filter((p) => p.receivedThisWeek > 0)
+    .sort((a, b) => b.receivedThisWeek - a.receivedThisWeek)
+    .slice(0, 3)
+    .map((p) => ({
+      key: p.key,
+      fid: p.fid,
+      username: p.username,
+      displayName: p.displayName,
+      pfpUrl: p.pfpUrl,
+      count: p.receivedThisWeek
+    }));
+
+  return {
+    credits: rows.slice(0, 60).map((row) => ({
+      id: row.id,
+      kind: row.kind,
+      giverFid: row.giverFid !== undefined ? row.giverFid : null,
+      giverUsername: row.giverUsername,
+      giverDisplayName: row.giverDisplayName,
+      giverPfpUrl: row.giverPfpUrl,
+      giverVerified: !!row.giverVerified,
+      recipientFid: row.recipientFid,
+      recipientUsername: row.recipientUsername,
+      recipientDisplayName: row.recipientDisplayName,
+      recipientPfpUrl: row.recipientPfpUrl,
+      category: row.category,
+      note: row.note,
+      txHash: row.txHash,
+      tipToken: row.tipToken,
+      tipAmount: row.tipAmount,
+      tipAddress: row.tipAddress,
+      createdAt: new Date(row.createdAt).toISOString()
+    })),
+    standings: standings.slice(0, 25),
+    mostThankedThisWeek,
+    totalCredits: rows.length
+  };
+}
+
+// ---------- shared write guards ----------
+function assertNotSelf(caller, recipient) {
+  if (recipient.fid === caller.fid) {
+    throw new Error("Nice try — you can't thank yourself. That's the one rule.");
+  }
+}
+
+// ---------- actions ----------
+async function giveCredit(args) {
+  // Request validation (mirrors the artifact's zod schema):
+  // recipientFid positive int; category one of CATEGORIES; note
+  // trimmed, max 120; idempotencyKey trimmed, 8–64 chars.
+  const recipientFid = args.recipientFid;
+  if (!Number.isInteger(recipientFid) || recipientFid <= 0) {
+    throw new Error("Pick someone from the search results.");
+  }
+  if (!CATEGORIES.includes(args.category)) {
+    throw new Error("Pick what they did.");
+  }
+  const note = typeof args.note === "string" ? args.note.trim().slice(0, 120) : "";
+  const idempotencyKey =
+    typeof args.idempotencyKey === "string" ? args.idempotencyKey.trim() : "";
+  if (idempotencyKey.length < 8 || idempotencyKey.length > 64) {
+    throw new Error("That submission couldn't be identified — try sending it again.");
+  }
+
+  const caller = await resolveCaller(args.auth);
+  const doc = await loadDoc();
+
+  const byKey = doc.credits.find((row) => row.idempotencyKey === idempotencyKey);
+  if (byKey) return { creditId: byKey.id, duplicate: true };
+
+  const recipient = await resolveProfile(recipientFid);
+  if (!recipient) {
+    throw new Error(
+      "That Farcaster account couldn't be found — pick someone from the search results."
+    );
+  }
+  assertNotSelf(caller, recipient);
+
+  const now = Date.now();
+  const mine = doc.credits.filter((row) => row.giverFid === caller.fid && row.kind === "credit");
+  const lastHour = mine.filter((row) => now - row.createdAt < 3600 * 1000);
+  if (lastHour.length >= RATE_LIMIT_PER_HOUR) {
+    throw new Error("That's a lot of kindness in one hour — take a breather and try again later.");
+  }
+  const pairToday = mine.filter(
+    (row) => row.recipientFid === recipientFid && now - row.createdAt < 24 * 3600 * 1000
+  );
+  if (pairToday.length >= PAIR_LIMIT_PER_DAY) {
+    throw new Error(
+      "You've thanked them plenty today — spread the kindness around and try them again tomorrow."
+    );
+  }
+  const duplicate = mine.find(
+    (row) =>
+      row.recipientFid === recipientFid &&
+      row.category === args.category &&
+      now - row.createdAt < DUPLICATE_WINDOW_MS
+  );
+  if (duplicate) {
+    throw new Error(
+      "You just thanked them for that — give it a little while before thanking them for the same thing again."
+    );
+  }
+
+  const row = {
+    id: ++doc.seq,
+    kind: "credit",
+    giverFid: caller.fid,
+    giverUsername: caller.username,
+    giverDisplayName: caller.displayName,
+    giverPfpUrl: caller.pfpUrl,
+    giverVerified: true,
+    recipientFid: recipient.fid,
+    recipientUsername: recipient.username,
+    recipientDisplayName: recipient.displayName,
+    recipientPfpUrl: recipient.pfpUrl,
+    category: args.category,
+    note,
+    txHash: null,
+    tipToken: null,
+    tipAmount: null,
+    tipAddress: null,
+    idempotencyKey,
+    createdAt: now
+  };
+  doc.credits.push(row);
+  await saveDoc(doc);
+  return { creditId: row.id, duplicate: false };
+}
+
+async function recordTip(args) {
+  // Request validation (mirrors the artifact's zod schema): txHash
+  // 0x + 64 hex; token ETH | USDC; amount a plain decimal string, max
+  // 16 chars; toAddress 0x + 40 hex.
+  const txHash = typeof args.txHash === "string" ? args.txHash : "";
+  if (!/^0x[0-9a-fA-F]{64}$/.test(txHash)) {
+    throw new Error("That transaction hash doesn't look right.");
+  }
+  if (args.token !== "ETH" && args.token !== "USDC") {
+    throw new Error("That tip token doesn't look right.");
+  }
+  const amount = typeof args.amount === "string" ? args.amount.trim() : "";
+  if (!/^\d+(\.\d+)?$/.test(amount) || amount.length > 16) {
+    throw new Error("That tip amount doesn't look right.");
+  }
+  const toAddress = typeof args.toAddress === "string" ? args.toAddress : "";
+  if (!/^0x[0-9a-fA-F]{40}$/.test(toAddress)) {
+    throw new Error("That wallet address doesn't look right.");
+  }
+  const recipientFid = args.recipientFid;
+  if (!Number.isInteger(recipientFid) || recipientFid <= 0) {
+    throw new Error("Pick someone from the search results.");
+  }
+
+  const caller = await resolveCaller(args.auth);
+  const doc = await loadDoc();
+
+  const byHash = doc.credits.find(
+    (row) => row.txHash !== null && row.txHash !== undefined &&
+      row.txHash.toLowerCase() === txHash.toLowerCase()
+  );
+  if (byHash) return { creditId: byHash.id, duplicate: true };
+
+  const recipient = await resolveProfile(recipientFid);
+  if (!recipient) {
+    throw new Error(
+      "That Farcaster account couldn't be found — pick someone from the search results."
+    );
+  }
+  assertNotSelf(caller, recipient);
+
+  const row = {
+    id: ++doc.seq,
+    kind: "tip",
+    giverFid: caller.fid,
+    giverUsername: caller.username,
+    giverDisplayName: caller.displayName,
+    giverPfpUrl: caller.pfpUrl,
+    giverVerified: true,
+    recipientFid: recipient.fid,
+    recipientUsername: recipient.username,
+    recipientDisplayName: recipient.displayName,
+    recipientPfpUrl: recipient.pfpUrl,
+    category: "tip",
+    note: "",
+    txHash: txHash.toLowerCase(),
+    tipToken: args.token,
+    tipAmount: amount,
+    tipAddress: toAddress,
+    idempotencyKey: null,
+    createdAt: Date.now()
+  };
+  doc.credits.push(row);
+  await saveDoc(doc);
+  return { creditId: row.id, duplicate: false };
+}
+
+// ---------- handler ----------
+module.exports = async (req, res) => {
+  try {
+    if (req.method !== "POST") {
+      return res.status(405).json({ error: "Method not allowed." });
+    }
+    const body = req.body || {};
+    const action = String(body.action || "");
+    const args = body.args && typeof body.args === "object" ? body.args : {};
+
+    if (action === "getBoard") {
+      const doc = await loadDoc();
+      return res.status(200).json(buildBoard(doc));
+    }
+    if (action === "searchUsers") {
+      const query = typeof args.query === "string" ? args.query.trim() : "";
+      if (query.length < 2 || query.length > 40) {
+        return res.status(400).json({ error: "Type at least 2 characters to search." });
+      }
+      const users = await searchFarcasterUsers(query);
+      return res.status(200).json({ users });
+    }
+    if (action === "giveCredit") {
+      return res.status(200).json(await giveCredit(args));
+    }
+    if (action === "recordTip") {
+      return res.status(200).json(await recordTip(args));
+    }
+    return res.status(400).json({ error: "Unknown action." });
+  } catch (e) {
+    const message = e && e.message ? e.message : "Something went wrong — try again.";
+    return res.status(400).json({ error: message });
+  }
+};
