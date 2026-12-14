@@ -1,0 +1,1406 @@
+import { useEffect, useMemo, useRef, useState, type FormEvent, type ReactNode } from "react";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+
+// Packaging note (Vercel export): in the Muse artifact build this import
+// came from @hatch/space-sdk. Here it is a tiny local equivalent — a fixed
+// top scrim that keeps content clear of the device safe area.
+function SafeAreaTopScrim() {
+  return (
+    <div
+      aria-hidden="true"
+      className="fixed top-0 left-0 right-0 z-40 pointer-events-none"
+      style={{
+        height: "env(safe-area-inset-top)",
+        background: "var(--bg)",
+      }}
+    />
+  );
+}
+
+// Input limits below mirror the server request schema in api/actions.js
+// (search query max 40, note max 120, tip amount max 16, address 42 chars)
+// — the artifact build injected them from the schema via a macro; the
+// values are written out here so the page and the server can't disagree.
+import {
+Backpack,
+BadgeCheck,
+Clock,
+ExternalLink,
+Gift,
+Handshake,
+Heart,
+Repeat,
+Search,
+Trophy,
+UserPlus,
+Wallet,
+Wrench,
+X,
+} from "lucide-react";
+import { api, type Board } from "./api";
+import {
+composeCast,
+detectFarcasterUser,
+getEthereumProvider,
+getQuickAuthToken,
+type EthProvider,
+type FarcasterUser,
+} from "./farcaster";
+
+type Credit = Board["credits"][number];
+type Person = Board["standings"][number];
+type SearchUser = Awaited<ReturnType<typeof api.searchUsers>>["users"][number];
+type CategoryId = "helped" | "ontime" | "intro" | "generous" | "fixed" | "gear" | "shift";
+type AuthPayload = { token: string };
+
+const CATEGORIES: { id: CategoryId; label: string; cast: string; Icon: typeof Handshake }[] = [
+  { id: "helped", label: "Helped out", cast: "for helping out", Icon: Handshake },
+  { id: "ontime", label: "On time", cast: "for showing up right on time", Icon: Clock },
+  { id: "intro", label: "Great intro", cast: "for a great intro", Icon: UserPlus },
+  { id: "generous", label: "Generous", cast: "for being generous", Icon: Gift },
+  { id: "fixed", label: "Fixed it", cast: "for fixing it", Icon: Wrench },
+  { id: "gear", label: "Lent gear", cast: "for lending me gear", Icon: Backpack },
+  { id: "shift", label: "Covered a shift", cast: "for covering for me", Icon: Repeat },
+];
+const TIP_CATEGORY = { label: "On-chain tip", Icon: Wallet };
+function categoryMeta(id: string): { label: string; Icon: typeof Handshake } {
+  if (id === "tip") return TIP_CATEGORY;
+  return CATEGORIES.find((c) => c.id === id) ?? CATEGORIES[0]!;
+}
+
+// Rank tiers, unchanged from v1.
+const TIERS = [
+  { min: 1200, label: "Supreme Kindness Comrade" },
+  { min: 1150, label: "Pillar of the Community" },
+  { min: 1100, label: "Model Citizen" },
+  { min: 1050, label: "Good Citizen" },
+  { min: 1000, label: "Certified Decent Human" },
+];
+function tierFor(score: number): { label: string; min: number; next: number | null } {
+  for (const tier of TIERS) {
+    if (score >= tier.min) {
+      const idx = TIERS.indexOf(tier);
+      return { label: tier.label, min: tier.min, next: idx > 0 ? TIERS[idx - 1]!.min : null };
+    }
+  }
+  return { label: TIERS[TIERS.length - 1]!.label, min: 1000, next: 1050 };
+}
+function tierLabelAt(score: number): string {
+  return tierFor(score).label;
+}
+
+function personName(displayName: string | null, username: string | null, fid: number | null): string {
+  if (displayName) return displayName;
+  if (username) return `@${username}`;
+  if (fid !== null) return `Farcaster member #${fid}`;
+  return "Someone";
+}
+
+const AV_COLORS = ["#7C5CFC", "#0A8A4B", "#D97706", "#2563EB", "#DB2777", "#0891B2", "#9333EA", "#C2410C", "#4D7C0F", "#B45309"];
+function avatarColor(name: string): string {
+  let h = 0;
+  for (let i = 0; i < name.length; i++) h = (h * 31 + name.charCodeAt(i)) >>> 0;
+  return AV_COLORS[h % AV_COLORS.length]!;
+}
+function initials(name: string): string {
+  const parts = name.replace(/^@/, "").split(/\s+/).filter(Boolean);
+  const first = parts[0]?.charAt(0) ?? "?";
+  const second = parts[1]?.charAt(0) ?? "";
+  return (first + second).toUpperCase();
+}
+
+function Avatar({
+  name,
+  pfpUrl,
+  size = 36,
+}: {
+  name: string;
+  pfpUrl: string | null;
+  size?: number;
+}) {
+  const [imgOk, setImgOk] = useState(true);
+  if (pfpUrl && imgOk) {
+    return (
+      <img
+        src={pfpUrl}
+        alt=""
+        width={size}
+        height={size}
+        onError={() => setImgOk(false)}
+        className="rounded-full object-cover flex-none"
+        style={{ width: size, height: size }}
+      />
+    );
+  }
+  return (
+    <span
+      aria-hidden="true"
+      className="rounded-full flex-none flex items-center justify-center text-white font-extrabold"
+      style={{ width: size, height: size, background: avatarColor(name), fontSize: size * 0.38 }}
+    >
+      {initials(name)}
+    </span>
+  );
+}
+
+function relativeTime(iso: string): string {
+  const then = new Date(iso).getTime();
+  const diff = Date.now() - then;
+  const minutes = Math.floor(diff / 60000);
+  if (minutes < 1) return "just now";
+  if (minutes < 60) return `${minutes}m ago`;
+  const hours = Math.floor(minutes / 60);
+  if (hours < 24) return `${hours}h ago`;
+  const days = Math.floor(hours / 24);
+  if (days < 7) return `${days}d ago`;
+  return new Date(iso).toLocaleDateString(undefined, { month: "short", day: "numeric" });
+}
+
+// ---------- on-chain tip helpers (Base) ----------
+
+const BASE_CHAIN_ID = "0x2105";
+const USDC_BASE = "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913";
+
+function toUnits(str: string, decimals: number): bigint {
+  const parts = str.split(".");
+  const whole = parts[0] === "" || parts[0] === undefined ? "0" : parts[0];
+  let frac = parts[1] ?? "";
+  if (frac.length > decimals) frac = frac.substring(0, decimals);
+  while (frac.length < decimals) frac += "0";
+  return BigInt(whole) * 10n ** BigInt(decimals) + BigInt(frac === "" ? "0" : frac);
+}
+function pad64(hex: string): string {
+  let out = hex;
+  while (out.length < 64) out = `0${out}`;
+  return out;
+}
+function shortAddr(a: string): string {
+  return `${a.slice(0, 6)}…${a.slice(-4)}`;
+}
+
+async function ensureBase(provider: EthProvider): Promise<void> {
+  const id = (await provider.request({ method: "eth_chainId" })) as string;
+  if (id === BASE_CHAIN_ID) return;
+  try {
+    await provider.request({
+      method: "wallet_switchEthereumChain",
+      params: [{ chainId: BASE_CHAIN_ID }],
+    });
+  } catch (e) {
+    if ((e as { code?: number })?.code === 4902) {
+      await provider.request({
+        method: "wallet_addEthereumChain",
+        params: [
+          {
+            chainId: BASE_CHAIN_ID,
+            chainName: "Base",
+            nativeCurrency: { name: "Ether", symbol: "ETH", decimals: 18 },
+            rpcUrls: ["https://mainnet.base.org"],
+            blockExplorerUrls: ["https://basescan.org"],
+          },
+        ],
+      });
+      return;
+    }
+    throw e;
+  }
+}
+
+// Polls the wallet provider for the transaction receipt. Resolves true
+// only when the receipt exists with a success status — a tip counts
+// toward the score only after this comes back true.
+async function watchReceipt(
+  provider: EthProvider,
+  hash: string,
+): Promise<"success" | "failed" | "timeout"> {
+  for (let tries = 0; tries < 40; tries++) {
+    try {
+      const receipt = (await provider.request({
+        method: "eth_getTransactionReceipt",
+        params: [hash],
+      })) as { status?: string } | null;
+      if (receipt) return receipt.status === "0x1" ? "success" : "failed";
+    } catch {
+      // keep polling
+    }
+    await new Promise((resolve) => setTimeout(resolve, 2500));
+  }
+  return "timeout";
+}
+
+// ---------- main app ----------
+
+export function App() {
+  const queryClient = useQueryClient();
+  const board = useQuery({ queryKey: ["board"], queryFn: () => api.getBoard({}) });
+  const invalidate = () => queryClient.invalidateQueries({ queryKey: ["board"] });
+
+  // ----- identity -----
+  const [fcUser, setFcUser] = useState<FarcasterUser | null>(null);
+  const [detecting, setDetecting] = useState(true);
+  useEffect(() => {
+    let live = true;
+    detectFarcasterUser()
+      .then((user) => {
+        if (live) {
+          setFcUser(user);
+          setDetecting(false);
+        }
+      })
+      .catch(() => {
+        if (live) setDetecting(false);
+      });
+    return () => {
+      live = false;
+    };
+  }, []);
+
+  // Giving requires a Quick Auth token the server verifies — there is
+  // no other identity in production. Outside a Farcaster client no
+  // token can be issued, so buildAuth returns null and writes stop
+  // with an explanation; the board itself stays public and readable.
+  async function buildAuth(): Promise<AuthPayload | null> {
+    const token = await getQuickAuthToken();
+    return token ? { token } : null;
+  }
+
+  // ----- my board row -----
+  const standings = useMemo(() => board.data?.standings ?? [], [board.data]);
+  const myPerson: Person | null = useMemo(() => {
+    if (!fcUser) return null;
+    return standings.find((p) => p.fid === fcUser.fid) ?? null;
+  }, [standings, fcUser]);
+
+  const myScore = myPerson?.score ?? 1000;
+  const myTier = tierFor(myScore);
+
+  function isMyCredit(credit: Credit): "gave" | "got" | null {
+    if (!fcUser) return null;
+    if (credit.giverFid === fcUser.fid) return "gave";
+    if (credit.recipientFid === fcUser.fid) return "got";
+    return null;
+  }
+
+  function scoreOfRecipient(credit: Credit): number | null {
+    const person = standings.find((p) => p.fid === credit.recipientFid);
+    return person?.score ?? null;
+  }
+
+  // ----- toast -----
+  const [toast, setToast] = useState<string | null>(null);
+  const toastTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  function showToast(msg: string) {
+    setToast(msg);
+    if (toastTimer.current) clearTimeout(toastTimer.current);
+    toastTimer.current = setTimeout(() => setToast(null), 2600);
+  }
+
+  // ----- give-a-credit form -----
+  const [whoQuery, setWhoQuery] = useState("");
+  const [debouncedQuery, setDebouncedQuery] = useState("");
+  const [recipient, setRecipient] = useState<SearchUser | null>(null);
+  const [pickedCat, setPickedCat] = useState<CategoryId | null>(null);
+  const [note, setNote] = useState("");
+  const [formError, setFormError] = useState<string | null>(null);
+  const [lastGiven, setLastGiven] = useState<{
+    creditId: number;
+    name: string;
+    username: string | null;
+    catLabel: string;
+    castPhrase: string;
+    note: string;
+    score: number;
+  } | null>(null);
+
+  useEffect(() => {
+    const t = setTimeout(() => setDebouncedQuery(whoQuery.trim()), 300);
+    return () => clearTimeout(t);
+  }, [whoQuery]);
+
+  const userSearch = useQuery({
+    queryKey: ["userSearch", debouncedQuery],
+    queryFn: () => api.searchUsers({ query: debouncedQuery }),
+    enabled: debouncedQuery.length >= 2 && !recipient,
+  });
+
+  const giveMutation = useMutation({
+    mutationFn: async (vars: {
+      auth: AuthPayload;
+      recipientFid: number;
+      category: CategoryId;
+      note: string;
+      idempotencyKey: string;
+    }) => api.giveCredit(vars),
+    onError: (error) => {
+      setFormError(error instanceof Error ? error.message : "That credit didn't go through — try again.");
+    },
+    onSuccess: (result) => {
+      if (!recipient || !pickedCat) return;
+      const cat = CATEGORIES.find((c) => c.id === pickedCat)!;
+      const before = standings.find((p) => p.fid === recipient.fid)?.score ?? 1000;
+      setLastGiven({
+        creditId: result.creditId,
+        name: personName(recipient.displayName, recipient.username, recipient.fid),
+        username: recipient.username,
+        catLabel: cat.label,
+        castPhrase: cat.cast,
+        note: note.trim(),
+        score: before + 50,
+      });
+      showToast(
+        result.duplicate
+          ? "That credit was already on the board — no double-count."
+          : `Kindness credit sent to ${personName(recipient.displayName, recipient.username, recipient.fid)} — +50 Social Credit`,
+      );
+      setRecipient(null);
+      setWhoQuery("");
+      setPickedCat(null);
+      setNote("");
+      setFormError(null);
+      invalidate();
+    },
+  });
+
+  async function submitGive(e: FormEvent) {
+    e.preventDefault();
+    setFormError(null);
+    if (!recipient) {
+      setFormError("Who did the kind thing? Search for their Farcaster account and pick them from the results.");
+      return;
+    }
+    if (fcUser && recipient.fid === fcUser.fid) {
+      setFormError("Nice try — you can't thank yourself. That's the one rule.");
+      return;
+    }
+    if (!pickedCat) {
+      setFormError("Tap what they did — helped out, on time, a great intro…");
+      return;
+    }
+    const auth = await buildAuth();
+    if (!auth) {
+      setFormError(
+        fcUser
+          ? "Your Farcaster sign-in didn't come through — reopen the app in Farcaster and try again."
+          : "Giving is verified with your Farcaster account — open the app inside Farcaster to give a credit.",
+      );
+      return;
+    }
+    giveMutation.mutate({
+      auth,
+      recipientFid: recipient.fid,
+      category: pickedCat,
+      note: note.trim(),
+      idempotencyKey:
+        typeof crypto !== "undefined" && "randomUUID" in crypto
+          ? crypto.randomUUID()
+          : `kc-${Date.now()}-${Math.floor(Math.random() * 1e9)}`,
+    });
+  }
+
+  // ----- casting -----
+  function castTextFor(credit: Credit): string {
+    const cat = CATEGORIES.find((c) => c.id === credit.category);
+    const phrase = cat?.cast ?? "";
+    const toName = personName(credit.recipientDisplayName, credit.recipientUsername, credit.recipientFid);
+    const toHandle = credit.recipientUsername ? `@${credit.recipientUsername}` : toName;
+    const score = scoreOfRecipient(credit);
+    const mine = isMyCredit(credit);
+    if (mine === "gave") {
+      return (
+        `Just gave a kindness credit to ${toHandle} ${phrase} ♥ +50 Social Credit` +
+        (credit.note ? `\n“${credit.note}”` : "") +
+        (score !== null ? `\nTheir score is now ${score} (${tierLabelAt(score)}).` : "") +
+        `\n\nNS Kindness Credits — it only goes up, it's only for nice things.`
+      );
+    }
+    const fromName = personName(credit.giverDisplayName, credit.giverUsername, credit.giverFid);
+    return (
+      `Got thanked ♥ ${fromName} gave me a kindness credit ${phrase} on NS Kindness Credits` +
+      (credit.note ? ` — “${credit.note}”` : "") +
+      `\nMy Social Credit Score™ is now ${myScore} — ${myTier.label}.` +
+      `\n\nThe score that only goes up.`
+    );
+  }
+
+  async function castLastGiven() {
+    if (!lastGiven) return;
+    const toHandle = lastGiven.username ? `@${lastGiven.username}` : lastGiven.name;
+    const text =
+      `Just gave a kindness credit to ${toHandle} ${lastGiven.castPhrase} ♥ +50 Social Credit` +
+      (lastGiven.note ? `\n“${lastGiven.note}”` : "") +
+      `\nTheir score is now ${lastGiven.score} (${tierLabelAt(lastGiven.score)}).` +
+      `\n\nNS Kindness Credits — it only goes up, it's only for nice things.`;
+    await composeCast(text);
+    showToast("Opening the Farcaster composer…");
+  }
+
+  // ----- on-chain tip (own state — sending a credit never resets it) -----
+  const [tipOpen, setTipOpen] = useState(false);
+  const [walletAccount, setWalletAccount] = useState<string | null>(null);
+  const [tipToken, setTipToken] = useState<"ETH" | "USDC">("USDC");
+  const [tipPreset, setTipPreset] = useState("5");
+  const [tipCustom, setTipCustom] = useState("");
+  const [tipAddress, setTipAddress] = useState("");
+  const [tipStatus, setTipStatus] = useState<{ msg: ReactNode; isErr: boolean } | null>(null);
+  const [tipSending, setTipSending] = useState(false);
+  const [pendingRecord, setPendingRecord] = useState<{
+    txHash: string;
+    token: "ETH" | "USDC";
+    amount: string;
+    toAddress: string;
+    recipientFid: number;
+    recipientName: string;
+  } | null>(null);
+  const [recording, setRecording] = useState(false);
+
+  const tipPresets = tipToken === "USDC" ? ["1", "5", "10"] : ["0.001", "0.005", "0.01"];
+  const activePreset = tipPresets.includes(tipPreset) ? tipPreset : tipPresets[1]!;
+  const tipAmount = tipCustom.trim() || activePreset;
+
+  function sayTip(msg: ReactNode, isErr = false) {
+    setTipStatus({ msg, isErr });
+  }
+
+  async function connectWallet(): Promise<{ provider: EthProvider; account: string } | null> {
+    const provider = await getEthereumProvider();
+    if (!provider) {
+      sayTip(
+        "No wallet found. Open this app inside Farcaster to tip from your Farcaster wallet, or open it in a browser with a wallet like MetaMask, Coinbase Wallet, or Rabby.",
+        true,
+      );
+      return null;
+    }
+    try {
+      const accounts = (await provider.request({ method: "eth_requestAccounts" })) as string[];
+      const account = accounts?.[0];
+      if (!account) {
+        sayTip("Your wallet didn't share an account, so no tip can be sent.", true);
+        return null;
+      }
+      setWalletAccount(account);
+      return { provider, account };
+    } catch {
+      sayTip("Wallet connection was declined — nothing was sent.", true);
+      return null;
+    }
+  }
+
+  async function recordPendingTip(pending: NonNullable<typeof pendingRecord>) {
+    setRecording(true);
+    try {
+      const auth = await buildAuth();
+      if (!auth) {
+        sayTip(
+          <>
+            The tip confirmed on Base, but there's no verified Farcaster sign-in to record the
+            credit under. Open the app inside Farcaster, then tap “Record the tip credit”.{" "}
+            <a
+              href={`https://basescan.org/tx/${pending.txHash}`}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="underline font-bold"
+            >
+              View on Basescan
+            </a>
+          </>,
+          true,
+        );
+        return;
+      }
+      const result = await api.recordTip({
+        auth,
+        recipientFid: pending.recipientFid,
+        txHash: pending.txHash,
+        token: pending.token,
+        amount: pending.amount,
+        toAddress: pending.toAddress,
+      });
+      setPendingRecord(null);
+      sayTip(
+        <>
+          Confirmed on Base — the tip counts. {pending.recipientName} just got +50 Social Credit.{" "}
+          <a
+            href={`https://basescan.org/tx/${pending.txHash}`}
+            target="_blank"
+            rel="noopener noreferrer"
+            className="underline font-bold"
+          >
+            View on Basescan
+          </a>
+          {result.duplicate ? " (This transaction was already recorded — no double-count.)" : ""}
+        </>,
+      );
+      invalidate();
+    } catch (error) {
+      sayTip(
+        <>
+          The tip confirmed on Base, but recording the credit failed:{" "}
+          {error instanceof Error ? error.message : "unknown error"}. The money moved — tap “Record
+          the tip credit” to finish counting it; the same transaction can't be counted twice.
+        </>,
+        true,
+      );
+    } finally {
+      setRecording(false);
+    }
+  }
+
+  async function sendTip() {
+    if (!recipient) {
+      sayTip("Pick who you're thanking above first — the tip is recorded as a credit to them.", true);
+      return;
+    }
+    const addr = tipAddress.trim();
+    if (!/^0x[0-9a-fA-F]{40}$/.test(addr)) {
+      sayTip(
+        "That doesn't look like a wallet address — it starts with 0x and is 42 characters long. Ask them for their Base address and paste it in.",
+        true,
+      );
+      return;
+    }
+    if (walletAccount && addr.toLowerCase() === walletAccount.toLowerCase()) {
+      sayTip("That's your own wallet address — tipping yourself doesn't count.", true);
+      return;
+    }
+    if (!/^\d+(\.\d+)?$/.test(tipAmount) || parseFloat(tipAmount) <= 0) {
+      sayTip("Pick an amount or type a custom one first.", true);
+      return;
+    }
+    setTipSending(true);
+    sayTip("Opening your wallet — confirm the tip there. Nothing moves until you approve it.");
+    try {
+      let provider: EthProvider;
+      let account: string;
+      if (walletAccount) {
+        const p = await getEthereumProvider();
+        if (!p) throw new Error("no provider");
+        provider = p;
+        account = walletAccount;
+      } else {
+        const connected = await connectWallet();
+        if (!connected) {
+          setTipSending(false);
+          return;
+        }
+        provider = connected.provider;
+        account = connected.account;
+      }
+      if (addr.toLowerCase() === account.toLowerCase()) {
+        sayTip("That's your own wallet address — tipping yourself doesn't count.", true);
+        setTipSending(false);
+        return;
+      }
+      await ensureBase(provider);
+      let tx: Record<string, unknown>;
+      if (tipToken === "ETH") {
+        tx = { from: account, to: addr, value: `0x${toUnits(tipAmount, 18).toString(16)}` };
+      } else {
+        const data =
+          "0xa9059cbb" +
+          pad64(addr.toLowerCase().replace(/^0x/, "")) +
+          pad64(toUnits(tipAmount, 6).toString(16));
+        tx = { from: account, to: USDC_BASE, data };
+      }
+      const hash = (await provider.request({
+        method: "eth_sendTransaction",
+        params: [tx],
+      })) as string;
+      sayTip(
+        <>
+          Tip submitted — waiting for Base to confirm before it counts.{" "}
+          <a
+            href={`https://basescan.org/tx/${hash}`}
+            target="_blank"
+            rel="noopener noreferrer"
+            className="underline font-bold"
+          >
+            Track it on Basescan
+          </a>
+        </>,
+      );
+      const outcome = await watchReceipt(provider, hash);
+      if (outcome === "failed") {
+        sayTip(
+          "That transaction failed on Base, so no credit was recorded and the tip doesn't count.",
+          true,
+        );
+        setTipSending(false);
+        return;
+      }
+      if (outcome === "timeout") {
+        sayTip(
+          <>
+            Still waiting for confirmation on Base — the tip was submitted but hasn't confirmed
+            yet, so it hasn't counted. Check it on{" "}
+            <a
+              href={`https://basescan.org/tx/${hash}`}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="underline font-bold"
+            >
+              Basescan
+            </a>
+            .
+          </>,
+        );
+        setTipSending(false);
+        return;
+      }
+      const pending = {
+        txHash: hash,
+        token: tipToken,
+        amount: tipAmount,
+        toAddress: addr,
+        recipientFid: recipient.fid,
+        recipientName: personName(recipient.displayName, recipient.username, recipient.fid),
+      };
+      setPendingRecord(pending);
+      setTipSending(false);
+      await recordPendingTip(pending);
+    } catch {
+      sayTip("The tip didn't go through — your wallet declined it or the network hiccuped. Nothing was recorded.", true);
+      setTipSending(false);
+    }
+  }
+
+  // ----- render helpers -----
+  const credits = board.data?.credits ?? [];
+  const mostThanked = board.data?.mostThankedThisWeek ?? [];
+  const myReceived = myPerson?.received ?? 0;
+  const myGiven = myPerson?.given ?? 0;
+  const myGivenWeek = myPerson?.givenThisWeek ?? 0;
+  const nextTierLabel = myTier.next ? tierLabelAt(myTier.next) : null;
+
+  return (
+    <div className="min-h-screen" style={{ background: "var(--bg)", color: "var(--text)" }}>
+      <SafeAreaTopScrim />
+      <div className="mx-auto max-w-[540px] px-4 pt-4 pb-14">
+        {/* Header — compact, as in v1's final layout */}
+        <header className="mb-3">
+          <p
+            className="text-xs font-bold uppercase m-0 mb-1"
+            style={{ color: "var(--accent)", letterSpacing: "0.06em" }}
+          >
+            Network School · Astana
+          </p>
+          <h1 className="text-2xl font-extrabold m-0 mb-1" style={{ letterSpacing: "-0.02em" }}>
+            Kindness Credits
+          </h1>
+          <p className="m-0 text-sm leading-snug" style={{ color: "var(--dim)" }}>
+            <strong style={{ color: "var(--text)" }}>Credits only go up. Nobody gets punished.</strong>{" "}
+            Thank someone kind — their Social Credit Score™ goes up.
+          </p>
+        </header>
+
+        {/* Identity strip */}
+        <div
+          className="rounded-2xl px-3.5 py-2.5 mb-3 text-sm"
+          style={{ background: "var(--surface)", border: "1px solid var(--border)" }}
+          aria-label="Your sign-in"
+        >
+          {detecting ? (
+            <p className="m-0" style={{ color: "var(--dim)" }}>
+              Checking for a Farcaster sign-in…
+            </p>
+          ) : fcUser ? (
+            <p className="m-0 flex items-center gap-2 flex-wrap">
+              <Avatar
+                name={fcUser.displayName ?? fcUser.username}
+                pfpUrl={fcUser.pfpUrl ?? null}
+                size={26}
+              />
+              <span>
+                Signed in as <b>{fcUser.displayName ?? fcUser.username}</b>{" "}
+                <span style={{ color: "var(--dim)" }}>@{fcUser.username}</span>
+              </span>
+              <span
+                className="inline-flex items-center gap-1 text-[11px] font-extrabold uppercase tracking-wide px-1.5 py-0.5 rounded-full"
+                style={{ background: "var(--surface-alt)", color: "var(--accent)" }}
+              >
+                <BadgeCheck size={11} strokeWidth={2.5} /> Verified by Farcaster
+              </span>
+            </p>
+          ) : (
+            <p className="m-0" style={{ color: "var(--dim)" }}>
+              You're viewing outside Farcaster. The board is public, but giving a credit needs
+              your verified Farcaster sign-in — open NS Kindness Credits inside Farcaster to
+              thank someone.
+            </p>
+          )}
+        </div>
+
+        {/* Give a credit */}
+        <form
+          onSubmit={submitGive}
+          noValidate
+          className="rounded-2xl p-3.5 mb-3"
+          style={{ background: "var(--surface)", border: "1px solid var(--border)" }}
+          aria-label="Give a credit"
+        >
+          <h2 className="text-[15px] font-extrabold m-0 mb-1">Give a credit</h2>
+          <p className="m-0 mb-3 text-sm" style={{ color: "var(--dim)" }}>
+            Who did something kind? Search for their Farcaster account, tap what they did, send.
+            Done.
+          </p>
+
+          <label htmlFor="whoSearch" className="block text-sm font-bold mb-1.5">
+            Who are you thanking?
+          </label>
+          {recipient ? (
+            <div
+              className="flex items-center gap-2.5 rounded-xl px-3 py-2"
+              style={{ background: "var(--surface-alt)", border: "1px solid var(--border)" }}
+            >
+              <Avatar
+                name={personName(recipient.displayName, recipient.username, recipient.fid)}
+                pfpUrl={recipient.pfpUrl}
+                size={34}
+              />
+              <span className="flex-1 min-w-0">
+                <b className="block truncate">
+                  {personName(recipient.displayName, recipient.username, recipient.fid)}
+                </b>
+                {recipient.username ? (
+                  <span className="text-xs font-bold" style={{ color: "var(--dim)" }}>
+                    @{recipient.username}
+                  </span>
+                ) : null}
+              </span>
+              <button
+                type="button"
+                aria-label="Clear the picked person"
+                className="rounded-full p-1.5"
+                style={{ color: "var(--dim)" }}
+                onClick={() => {
+                  setRecipient(null);
+                  setWhoQuery("");
+                }}
+              >
+                <X size={18} />
+              </button>
+            </div>
+          ) : (
+            <>
+              <div className="relative">
+                <Search
+                  size={17}
+                  className="absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none"
+                  style={{ color: "var(--dim)" }}
+                />
+                <input
+                  maxLength={40}
+                  id="whoSearch"
+                  type="text"
+                  autoComplete="off"
+                  placeholder="Search Farcaster by name or @username"
+                  value={whoQuery}
+                  onChange={(e) => setWhoQuery(e.target.value)}
+                  className="w-full rounded-xl pl-9 pr-3 py-2.5 text-[15px]"
+                  style={{
+                    background: "var(--bg)",
+                    border: "1px solid var(--border)",
+                    color: "var(--text)",
+                  }}
+                />
+              </div>
+              {debouncedQuery.length >= 2 ? (
+                <div className="mt-2">
+                  {userSearch.isPending ? (
+                    <p className="m-0 text-sm px-1 py-1" style={{ color: "var(--dim)" }}>
+                      Searching Farcaster…
+                    </p>
+                  ) : userSearch.isError ? (
+                    <p className="m-0 text-sm px-1 py-1" style={{ color: "var(--danger)" }} role="alert">
+                      Search didn't answer — check your connection and try again.
+                    </p>
+                  ) : (userSearch.data?.users.length ?? 0) === 0 ? (
+                    <p className="m-0 text-sm px-1 py-1" style={{ color: "var(--dim)" }}>
+                      No Farcaster accounts match that — try another spelling.
+                    </p>
+                  ) : (
+                    <ul className="m-0 p-0 list-none rounded-xl overflow-hidden" style={{ border: "1px solid var(--border)" }}>
+                      {(userSearch.data?.users ?? []).map((u) => (
+                        <li key={u.fid}>
+                          <button
+                            type="button"
+                            className="w-full flex items-center gap-2.5 px-3 py-2 text-left"
+                            style={{ background: "var(--surface)" }}
+                            onClick={() => setRecipient(u)}
+                          >
+                            <Avatar
+                              name={personName(u.displayName, u.username, u.fid)}
+                              pfpUrl={u.pfpUrl}
+                              size={32}
+                            />
+                            <span className="min-w-0">
+                              <b className="block truncate text-sm">
+                                {personName(u.displayName, u.username, u.fid)}
+                              </b>
+                              {u.username ? (
+                                <span className="text-xs font-bold" style={{ color: "var(--dim)" }}>
+                                  @{u.username}
+                                </span>
+                              ) : null}
+                            </span>
+                          </button>
+                        </li>
+                      ))}
+                    </ul>
+                  )}
+                </div>
+              ) : (
+                <p className="m-0 mt-1.5 text-xs font-bold" style={{ color: "var(--dim)" }}>
+                  Recipients are real Farcaster accounts — no typed names, no invented handles.
+                </p>
+              )}
+            </>
+          )}
+
+          <span className="block text-sm font-bold mt-4 mb-1.5" id="catLabel">
+            What did they do?
+          </span>
+          <div className="flex flex-wrap gap-1.5" role="group" aria-labelledby="catLabel">
+            {CATEGORIES.map((cat) => {
+              const active = pickedCat === cat.id;
+              return (
+                <button
+                  key={cat.id}
+                  type="button"
+                  aria-pressed={active}
+                  onClick={() => setPickedCat(active ? null : cat.id)}
+                  className="inline-flex items-center gap-1.5 rounded-full px-3 py-2 text-sm font-bold"
+                  style={{
+                    background: active ? "var(--accent)" : "var(--bg)",
+                    color: active ? "var(--on-accent)" : "var(--text)",
+                    border: `1px solid ${active ? "var(--accent)" : "var(--border)"}`,
+                  }}
+                >
+                  <cat.Icon size={15} strokeWidth={2.4} />
+                  {cat.label}
+                </button>
+              );
+            })}
+          </div>
+
+          <label htmlFor="noteInput" className="block text-sm font-bold mt-4 mb-1.5">
+            One line on what happened (optional)
+          </label>
+          <input
+            maxLength={120}
+            id="noteInput"
+            type="text"
+            autoComplete="off"
+            placeholder="e.g. Carried my bags up four floors in the snow"
+            value={note}
+            onChange={(e) => setNote(e.target.value)}
+            className="w-full rounded-xl px-3 py-2.5 text-[15px]"
+            style={{ background: "var(--bg)", border: "1px solid var(--border)", color: "var(--text)" }}
+          />
+
+          {/* On-chain tip — separate state; submitting a credit never touches it */}
+          <div
+            className="mt-4 rounded-xl overflow-hidden"
+            style={{ border: "1px solid var(--border)" }}
+          >
+            <button
+              type="button"
+              aria-expanded={tipOpen}
+              onClick={() => setTipOpen((v) => !v)}
+              className="w-full flex items-center gap-2 px-3 py-2.5 text-left font-extrabold text-sm"
+              style={{ background: "var(--gold-soft)", color: "var(--text)" }}
+            >
+              <Wallet size={16} strokeWidth={2.4} />
+              Add an on-chain tip
+              <span className="font-bold text-xs" style={{ color: "var(--dim)" }}>
+                Base · ETH or USDC
+              </span>
+            </button>
+            {tipOpen ? (
+              <div className="px-3 py-3" style={{ background: "var(--surface)" }}>
+                <p className="m-0 mb-3 text-sm" style={{ color: "var(--dim)" }}>
+                  Send real money from your wallet straight to theirs on Base — the app never
+                  touches it, and your wallet asks you to confirm before anything moves. The tip is
+                  recorded as a credit to the person picked above, and only counts once the
+                  transaction confirms.
+                </p>
+                <div className="flex items-center gap-2.5 mb-3">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      if (!walletAccount) void connectWallet();
+                    }}
+                    className="rounded-xl px-3.5 py-2 font-extrabold text-sm"
+                    style={{
+                      background: walletAccount ? "var(--surface-alt)" : "var(--accent)",
+                      color: walletAccount ? "var(--text)" : "var(--on-accent)",
+                    }}
+                  >
+                    {walletAccount ? "Wallet connected" : "Connect wallet"}
+                  </button>
+                  {walletAccount ? (
+                    <span className="text-sm font-bold" style={{ color: "var(--dim)" }}>
+                      {shortAddr(walletAccount)}
+                    </span>
+                  ) : null}
+                </div>
+                <label htmlFor="tipAddr" className="block text-sm font-bold mb-1.5">
+                  Their wallet address (Base)
+                </label>
+                <input
+                  maxLength={42}
+                  id="tipAddr"
+                  type="text"
+                  autoComplete="off"
+                  spellCheck={false}
+                  placeholder="0x…"
+                  value={tipAddress}
+                  onChange={(e) => setTipAddress(e.target.value)}
+                  className="w-full rounded-xl px-3 py-2.5 text-[15px] font-mono"
+                  style={{ background: "var(--bg)", border: "1px solid var(--border)", color: "var(--text)" }}
+                />
+                <span className="block text-sm font-bold mt-3.5 mb-1.5" id="tokenLabel">
+                  Token
+                </span>
+                <div className="flex gap-1.5" role="group" aria-labelledby="tokenLabel">
+                  {(["USDC", "ETH"] as const).map((t) => (
+                    <button
+                      key={t}
+                      type="button"
+                      aria-pressed={tipToken === t}
+                      onClick={() => setTipToken(t)}
+                      className="rounded-full px-3.5 py-2 text-sm font-bold"
+                      style={{
+                        background: tipToken === t ? "var(--accent)" : "var(--bg)",
+                        color: tipToken === t ? "var(--on-accent)" : "var(--text)",
+                        border: `1px solid ${tipToken === t ? "var(--accent)" : "var(--border)"}`,
+                      }}
+                    >
+                      {t}
+                    </button>
+                  ))}
+                </div>
+                <span className="block text-sm font-bold mt-3.5 mb-1.5" id="amtLabel">
+                  Amount
+                </span>
+                <div className="flex flex-wrap gap-1.5" role="group" aria-labelledby="amtLabel">
+                  {tipPresets.map((a) => (
+                    <button
+                      key={a}
+                      type="button"
+                      aria-pressed={tipCustom.trim() === "" && activePreset === a}
+                      onClick={() => {
+                        setTipPreset(a);
+                        setTipCustom("");
+                      }}
+                      className="rounded-full px-3.5 py-2 text-sm font-bold"
+                      style={{
+                        background:
+                          tipCustom.trim() === "" && activePreset === a ? "var(--accent)" : "var(--bg)",
+                        color:
+                          tipCustom.trim() === "" && activePreset === a
+                            ? "var(--on-accent)"
+                            : "var(--text)",
+                        border: `1px solid ${
+                          tipCustom.trim() === "" && activePreset === a ? "var(--accent)" : "var(--border)"
+                        }`,
+                      }}
+                    >
+                      {a} {tipToken}
+                    </button>
+                  ))}
+                </div>
+                <input
+                  maxLength={16}
+                  type="text"
+                  inputMode="decimal"
+                  aria-label="Custom tip amount"
+                  placeholder="Custom amount"
+                  value={tipCustom}
+                  onChange={(e) => setTipCustom(e.target.value)}
+                  className="w-full rounded-xl px-3 py-2.5 text-[15px] mt-2"
+                  style={{ background: "var(--bg)", border: "1px solid var(--border)", color: "var(--text)" }}
+                />
+                <button
+                  type="button"
+                  onClick={() => void sendTip()}
+                  disabled={tipSending || recording}
+                  className="w-full rounded-xl py-3 font-extrabold text-[15px] mt-3.5 disabled:opacity-60"
+                  style={{ background: "var(--gold-coin)", color: "#3D2A00" }}
+                >
+                  {tipSending ? "Working with your wallet…" : `Send tip${tipAmount ? ` — ${tipAmount} ${tipToken}` : ""}`}
+                </button>
+                {pendingRecord ? (
+                  <button
+                    type="button"
+                    onClick={() => void recordPendingTip(pendingRecord)}
+                    disabled={recording}
+                    className="w-full rounded-xl py-2.5 font-extrabold text-sm mt-2 disabled:opacity-60"
+                    style={{ background: "var(--surface-alt)", color: "var(--accent)" }}
+                  >
+                    {recording ? "Recording…" : "Record the tip credit"}
+                  </button>
+                ) : null}
+                {tipStatus ? (
+                  <div
+                    role="status"
+                    className="mt-3 rounded-xl px-3 py-2.5 text-sm leading-snug"
+                    style={{
+                      background: tipStatus.isErr ? "var(--danger-soft)" : "var(--gold-soft)",
+                      color: tipStatus.isErr ? "var(--danger)" : "var(--text)",
+                    }}
+                  >
+                    {tipStatus.msg}
+                  </div>
+                ) : null}
+              </div>
+            ) : null}
+          </div>
+
+          {formError ? (
+            <p
+              className="m-0 mt-3 rounded-xl px-3 py-2.5 text-sm font-bold"
+              style={{ background: "var(--danger-soft)", color: "var(--danger)" }}
+              role="alert"
+            >
+              {formError}
+            </p>
+          ) : null}
+          <button
+            type="submit"
+            disabled={giveMutation.isPending}
+            className="w-full rounded-xl py-3 font-extrabold text-[15px] mt-3.5 disabled:opacity-60 inline-flex items-center justify-center gap-2"
+            style={{ background: "var(--accent)", color: "var(--on-accent)" }}
+          >
+            {giveMutation.isPending ? "Sending…" : "Send credit"}
+            <Heart size={16} strokeWidth={2.6} fill="currentColor" />
+          </button>
+
+          {lastGiven ? (
+            <div
+              className="mt-3 rounded-xl px-3 py-3 flex items-center gap-3 flex-wrap"
+              style={{ background: "var(--gold-soft)" }}
+            >
+              <p className="m-0 text-sm flex-1 min-w-[200px]">
+                Credit sent to <b>{lastGiven.name}</b> — their Social Credit Score™ just went up +50
+                to {lastGiven.score}. Cast it so they see it twice?
+              </p>
+              <button
+                type="button"
+                onClick={() => void castLastGiven()}
+                className="rounded-xl px-4 py-2.5 font-extrabold text-sm"
+                style={{ background: "var(--gold-coin)", color: "#3D2A00" }}
+              >
+                Cast it
+              </button>
+            </div>
+          ) : null}
+        </form>
+
+        {/* Your score — score, rank, and counts in one slim card */}
+        <section
+          className="rounded-2xl p-3.5 mb-3"
+          style={{ background: "var(--surface)", border: "1px solid var(--border)" }}
+          aria-label="Your credits and social credit score"
+        >
+          <div className="flex items-baseline gap-2.5 flex-wrap">
+            <span
+              className="text-xs font-extrabold uppercase"
+              style={{ color: "var(--dim)", letterSpacing: "0.06em" }}
+            >
+              Your Social Credit Score™
+            </span>
+            <span className="text-[26px] leading-none font-extrabold" style={{ letterSpacing: "-0.02em" }}>
+              {myScore}
+            </span>
+            <span
+              className="text-xs font-extrabold px-2 py-1 rounded-full"
+              style={{ background: "var(--gold-soft)", color: "var(--gold)" }}
+            >
+              {myTier.label}
+            </span>
+            <span className="text-xs font-bold" style={{ color: "var(--dim)" }}>
+              {myTier.next && nextTierLabel
+                ? `${myTier.next - myScore} pts to ${nextTierLabel}`
+                : "Top rank — nowhere higher to go"}
+            </span>
+          </div>
+          <div className="grid grid-cols-3 gap-2 mt-3">
+            {[
+              { n: myReceived, label: "received" },
+              { n: myGiven, label: "given" },
+              { n: myGivenWeek, label: "given this week" },
+            ].map((s) => (
+              <div
+                key={s.label}
+                className="rounded-xl px-2.5 py-1.5 text-center"
+                style={{ background: "var(--bg)" }}
+              >
+                <b className="block text-[19px] leading-tight">{s.n}</b>
+                <span className="text-xs font-bold" style={{ color: "var(--dim)" }}>
+                  {s.label}
+                </span>
+              </div>
+            ))}
+          </div>
+          <p className="m-0 mt-2.5 text-sm" style={{ color: "var(--dim)" }}>
+            1,000 base + 50 per credit received + 20 per credit given. It only goes up — no
+            streaks to lose, no score to defend.
+          </p>
+        </section>
+
+        {/* Recent kindness feed */}
+        <div className="flex items-baseline justify-between mt-5 mb-2 px-0.5">
+          <h2 className="text-[17px] font-extrabold m-0">Recent kindness</h2>
+          <span className="text-xs font-bold" style={{ color: "var(--dim)" }}>
+            {board.data ? `${board.data.totalCredits} ${board.data.totalCredits === 1 ? "credit" : "credits"}` : ""}
+          </span>
+        </div>
+        {board.isPending ? (
+          <p className="text-sm px-0.5" style={{ color: "var(--dim)" }}>
+            Loading the feed…
+          </p>
+        ) : credits.length === 0 ? (
+          <div
+            className="rounded-2xl px-3.5 py-5 text-center text-sm"
+            style={{ background: "var(--surface)", border: "1px dashed var(--border)", color: "var(--dim)" }}
+          >
+            No kindness yet. Fix that above — it takes ten seconds.
+          </div>
+        ) : (
+          <div className="flex flex-col gap-2.5">
+            {credits.map((credit) => {
+              const cat = categoryMeta(credit.category);
+              const mine = isMyCredit(credit);
+              const giverName = personName(credit.giverDisplayName, credit.giverUsername, credit.giverFid);
+              const recipientName = personName(
+                credit.recipientDisplayName,
+                credit.recipientUsername,
+                credit.recipientFid,
+              );
+              const recipientScore = scoreOfRecipient(credit);
+              return (
+                <article
+                  key={credit.id}
+                  className="rounded-2xl px-3.5 py-3"
+                  style={{
+                    background: "var(--surface)",
+                    border: `1px solid ${mine ? "var(--accent)" : "var(--border)"}`,
+                  }}
+                >
+                  <div className="flex items-center gap-2.5">
+                    <Avatar name={giverName} pfpUrl={credit.giverPfpUrl} size={36} />
+                    <span className="flex-1 min-w-0 text-[15px] leading-snug">
+                      <b>{giverName}</b> thanked{" "}
+                      <b>{recipientName}</b>
+                    </span>
+                    <Heart size={17} style={{ color: "var(--gold-coin)" }} fill="currentColor" aria-hidden="true" />
+                  </div>
+                  <span
+                    className="inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 text-xs font-extrabold mt-2"
+                    style={{ background: "var(--surface-alt)", color: "var(--accent)" }}
+                  >
+                    <cat.Icon size={13} strokeWidth={2.5} />
+                    {cat.label}
+                    {credit.kind === "tip" && credit.tipAmount && credit.tipToken
+                      ? ` · ${credit.tipAmount} ${credit.tipToken}`
+                      : ""}
+                  </span>
+                  {credit.note ? (
+                    <p className="m-0 mt-2 text-[15px] leading-snug">“{credit.note}”</p>
+                  ) : null}
+                  <div
+                    className="flex items-center gap-3 flex-wrap mt-2 text-xs font-bold"
+                    style={{ color: "var(--dim)" }}
+                  >
+                    <span>{relativeTime(credit.createdAt)}</span>
+                    {recipientScore !== null ? <span>★ {recipientName}: {recipientScore}</span> : null}
+                    {credit.txHash ? (
+                      <a
+                        href={`https://basescan.org/tx/${credit.txHash}`}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="inline-flex items-center gap-1 underline"
+                        style={{ color: "var(--accent)" }}
+                      >
+                        View on Basescan <ExternalLink size={11} />
+                      </a>
+                    ) : null}
+                    {mine === "gave" && credit.kind === "credit" ? (
+                      <button
+                        type="button"
+                        className="underline font-extrabold"
+                        style={{ color: "var(--accent)", minHeight: 32 }}
+                        onClick={() => {
+                          void composeCast(castTextFor(credit)).then(() =>
+                            showToast("Opening the Farcaster composer…"),
+                          );
+                        }}
+                      >
+                        Cast it
+                      </button>
+                    ) : null}
+                    {mine === "got" && credit.kind === "credit" ? (
+                      <button
+                        type="button"
+                        className="underline font-extrabold"
+                        style={{ color: "var(--accent)", minHeight: 32 }}
+                        onClick={() => {
+                          void composeCast(castTextFor(credit)).then(() =>
+                            showToast("Opening the Farcaster composer…"),
+                          );
+                        }}
+                      >
+                        Share the thanks
+                      </button>
+                    ) : null}
+                  </div>
+                </article>
+              );
+            })}
+          </div>
+        )}
+
+        {/* Most thanked this week */}
+        <section
+          className="rounded-2xl p-3.5 mb-3"
+          style={{ background: "var(--surface)", border: "1px solid var(--border)" }}
+          aria-label="Most thanked this week"
+        >
+          <h2 className="text-[15px] font-extrabold m-0 mb-2.5 flex items-center gap-2">
+            <Heart size={16} strokeWidth={2.6} style={{ color: "var(--accent)" }} fill="currentColor" />
+            Most thanked this week
+          </h2>
+          <div className="flex flex-wrap gap-1.5">
+            {mostThanked.length ? (
+              mostThanked.map((t) => (
+                <span
+                  key={t.key}
+                  className="inline-flex items-center gap-2 rounded-full pl-1 pr-3 py-1 text-sm font-bold"
+                  style={{ background: "var(--bg)", border: "1px solid var(--border)" }}
+                >
+                  <Avatar
+                    name={personName(t.displayName, t.username, t.fid)}
+                    pfpUrl={t.pfpUrl}
+                    size={24}
+                  />
+                  {personName(t.displayName, t.username, t.fid)} <b>×{t.count}</b>
+                </span>
+              ))
+            ) : (
+              <span className="text-sm" style={{ color: "var(--dim)" }}>
+                Nobody yet — be the first to thank someone
+              </span>
+            )}
+          </div>
+          <p className="m-0 mt-2.5 text-sm" style={{ color: "var(--dim)" }}>
+            Not a leaderboard — just who's been getting thanked lately. Real credits from the last 7
+            days.
+          </p>
+        </section>
+
+        {/* Standings */}
+        <section
+          className="rounded-2xl p-3.5 mb-3"
+          style={{ background: "var(--surface)", border: "1px solid var(--border)" }}
+          aria-label="Social credit standings"
+        >
+          <h2 className="text-[15px] font-extrabold m-0 mb-1 flex items-center gap-2">
+            <Trophy size={16} strokeWidth={2.4} style={{ color: "var(--gold)" }} />
+            Social Credit Standings
+          </h2>
+          <p className="m-0 mb-2.5 text-sm" style={{ color: "var(--dim)" }}>
+            The official* ranking of kindness. <i>*Not official. Not enforced. Pure bragging rights.</i>
+          </p>
+          {board.isPending ? (
+            <p className="m-0 text-sm" style={{ color: "var(--dim)" }}>
+              Loading the board…
+            </p>
+          ) : board.isError ? (
+            <p className="m-0 text-sm" style={{ color: "var(--danger)" }} role="alert">
+              The board didn't load — pull to retry in a moment.
+            </p>
+          ) : standings.length === 0 ? (
+            <p className="m-0 text-sm" style={{ color: "var(--dim)" }}>
+              No credits yet — the standings start with the first thank-you.
+            </p>
+          ) : (
+            <div>
+              {standings.map((person, idx) => {
+                const isMe =
+                  (fcUser && person.fid === fcUser.fid) ||
+                  (myPerson !== null && person.key === myPerson.key && myPerson.key !== "me");
+                return (
+                  <div
+                    key={person.key}
+                    className="flex items-center gap-2.5 py-2"
+                    style={{
+                      borderTop: idx === 0 ? "none" : "1px solid var(--border)",
+                      background: isMe ? "var(--surface-alt)" : "transparent",
+                      borderRadius: isMe ? 10 : 0,
+                      paddingLeft: isMe ? 6 : 0,
+                      paddingRight: isMe ? 6 : 0,
+                    }}
+                  >
+                    <span
+                      className="w-[26px] h-[26px] flex-none rounded-full flex items-center justify-center text-xs font-extrabold"
+                      style={{
+                        background: idx < 3 ? "var(--gold-coin)" : "var(--bg)",
+                        color: idx < 3 ? "#5C3D00" : "var(--dim)",
+                      }}
+                    >
+                      {idx + 1}
+                    </span>
+                    <Avatar
+                      name={personName(person.displayName, person.username, person.fid)}
+                      pfpUrl={person.pfpUrl}
+                      size={34}
+                    />
+                    <span className="flex-1 min-w-0">
+                      <b className="block text-sm leading-snug">
+                        {personName(person.displayName, person.username, person.fid)}
+                      </b>
+                      <span className="text-xs font-bold block leading-snug" style={{ color: "var(--dim)" }}>
+                        {tierLabelAt(person.score)} · {person.received} received · {person.given} given
+                      </span>
+                    </span>
+                    <span className="text-right flex-none">
+                      <b className="block text-lg leading-none">{person.score}</b>
+                      <span
+                        className="text-[11px] font-extrabold uppercase"
+                        style={{ color: "var(--gold)", letterSpacing: "0.04em" }}
+                      >
+                        credit score
+                      </span>
+                    </span>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+          <p className="m-0 mt-3 text-sm leading-snug" style={{ color: "var(--dim)" }}>
+            <b style={{ color: "var(--text)" }}>The rules (all of them):</b> Scores only go up.
+            There are no deductions, no penalties, and no way to lose points — not for being late,
+            not for anything. The only way to climb is to be kind or be thanked. Yes, giving counts
+            too, because givers should win as well.
+          </p>
+        </section>
+
+        <p className="mt-5 text-xs leading-relaxed" style={{ color: "var(--dim)" }}>
+          Every credit lives on the shared board — everyone sees the same feed, standings, and
+          scores. On-chain tips are real transfers from your own wallet on Base; a tip counts only
+          after its transaction confirms.
+        </p>
+      </div>
+
+      {toast ? (
+        <div
+          role="status"
+          className="fixed left-1/2 -translate-x-1/2 bottom-safe-offset-6 z-50 max-w-[92vw] rounded-full px-4 py-2.5 text-sm font-bold text-white shadow-lg text-center"
+          style={{ background: "var(--plum-deep)" }}
+        >
+          {toast}
+        </div>
+      ) : null}
+    </div>
+  );
+}
