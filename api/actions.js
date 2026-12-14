@@ -9,7 +9,8 @@ import fs from "node:fs";
 // error messages below match it exactly). One endpoint:
 //
 //   POST /api/actions { action: "getBoard" | "searchUsers" |
-//                       "giveCredit" | "recordTip", args: {...} }
+//                       "getRecipientWallets" | "giveCredit" |
+//                       "recordTip", args: {...} }
 //
 // The board is shared: every credit lives in one server-side store, so
 // the feed, standings, scores, and "most thanked this week" are computed
@@ -32,6 +33,16 @@ import fs from "node:fs";
 // from `searchUsers` (Warpcast's public user search) and sends only
 // the recipient fid; the server resolves the recipient's profile from
 // that fid at write time.
+//
+// Tip address auto-fill: the same user-by-fid lookup also returns the
+// account's verified Ethereum addresses (Warpcast's `extras.ethWallets`
+// — the addresses the account itself verified on Farcaster). The
+// `getRecipientWallets` action exposes them so the tip form can
+// pre-fill the recipient's first verified wallet instead of making the
+// giver paste an address. Addresses are only ever the ones Warpcast
+// reports for that fid — never invented, guessed, or derived. A tip
+// whose destination is one of the giver's own verified addresses is
+// rejected as a self-tip.
 //
 // Anti-spam, all enforced server-side:
 // - Nobody can thank themselves (verified fid equality).
@@ -69,6 +80,24 @@ const DUPLICATE_WINDOW_MS = 15 * 60 * 1000;
 const RATE_LIMIT_PER_HOUR = 20;
 const PAIR_LIMIT_PER_DAY = 5;
 const HANDLE_PATTERN = /^[A-Za-z0-9._-]+$/;
+const ETH_ADDRESS_PATTERN = /^0x[0-9a-fA-F]{40}$/;
+
+// Keeps only well-formed Ethereum addresses from a Warpcast payload,
+// de-duplicated case-insensitively, order preserved.
+function sanitizeEthAddresses(raw) {
+  if (!Array.isArray(raw)) return [];
+  const seen = new Set();
+  const out = [];
+  for (const value of raw) {
+    if (typeof value !== "string" || !ETH_ADDRESS_PATTERN.test(value)) continue;
+    const key = value.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(value);
+    if (out.length >= 10) break;
+  }
+  return out;
+}
 
 function seed() {
   return { credits: [], seq: 0 };
@@ -284,7 +313,8 @@ async function resolveProfile(fid) {
       signal: ctrl.signal
     });
     if (res.status === 404) return null;
-    if (!res.ok) return { fid, username: null, displayName: null, pfpUrl: null };
+    if (!res.ok)
+      return { fid, username: null, displayName: null, pfpUrl: null, verifiedEthAddresses: [] };
     const data = await res.json();
     const user = data && data.result && data.result.user;
     if (!user) return null;
@@ -301,10 +331,13 @@ async function resolveProfile(fid) {
       pfpUrl:
         user.pfp && typeof user.pfp.url === "string" && user.pfp.url.startsWith("https://")
           ? user.pfp.url.slice(0, 500)
-          : null
+          : null,
+      verifiedEthAddresses: sanitizeEthAddresses(
+        data.result.extras ? data.result.extras.ethWallets : null
+      )
     };
   } catch (e) {
-    return { fid, username: null, displayName: null, pfpUrl: null };
+    return { fid, username: null, displayName: null, pfpUrl: null, verifiedEthAddresses: [] };
   } finally {
     clearTimeout(timer);
   }
@@ -331,7 +364,8 @@ async function resolveCaller(auth) {
     fid,
     username: profile ? profile.username : null,
     displayName: profile ? profile.displayName : null,
-    pfpUrl: profile ? profile.pfpUrl : null
+    pfpUrl: profile ? profile.pfpUrl : null,
+    verifiedEthAddresses: profile ? profile.verifiedEthAddresses : []
   };
 }
 
@@ -367,7 +401,11 @@ async function searchFarcasterUsers(query) {
         pfpUrl:
           u.pfp && typeof u.pfp.url === "string" && u.pfp.url.startsWith("https://")
             ? u.pfp.url.slice(0, 500)
-            : null
+            : null,
+        // The search payload carries no wallet data; verified
+        // addresses are fetched per picked recipient via
+        // getRecipientWallets (the user-by-fid lookup).
+        verifiedEthAddresses: []
       });
     }
     if (searchCache.size > 100) searchCache.clear();
@@ -497,6 +535,23 @@ function assertNotSelf(caller, recipient) {
 }
 
 // ---------- actions ----------
+// Returns the Ethereum addresses a Farcaster account has verified on
+// Farcaster, so the tip form can pre-fill the recipient's wallet.
+// Empty list when the account has no verified Ethereum wallet.
+async function getRecipientWallets(args) {
+  const fid = args.fid;
+  if (!Number.isInteger(fid) || fid <= 0) {
+    throw new Error("Pick someone from the search results.");
+  }
+  const profile = await resolveProfile(fid);
+  if (!profile) {
+    throw new Error(
+      "That Farcaster account couldn't be found — pick someone from the search results."
+    );
+  }
+  return { fid: profile.fid, username: profile.username, addresses: profile.verifiedEthAddresses };
+}
+
 async function giveCredit(args) {
   // Request validation (mirrors the artifact's zod schema):
   // recipientFid positive int; category one of CATEGORIES; note
@@ -621,6 +676,13 @@ async function recordTip(args) {
     );
   }
   assertNotSelf(caller, recipient);
+  // Self-tip by wallet: the destination being one of the giver's own
+  // verified Farcaster addresses is a self-tip too, whether the
+  // address was auto-filled from a profile or pasted by hand.
+  const destLower = toAddress.toLowerCase();
+  if ((caller.verifiedEthAddresses || []).some((a) => a.toLowerCase() === destLower)) {
+    throw new Error("That's your own wallet address — tipping yourself doesn't count.");
+  }
 
   const row = {
     id: ++doc.seq,
@@ -669,6 +731,9 @@ export default async (req, res) => {
       }
       const users = await searchFarcasterUsers(query);
       return res.status(200).json({ users });
+    }
+    if (action === "getRecipientWallets") {
+      return res.status(200).json(await getRecipientWallets(args));
     }
     if (action === "giveCredit") {
       return res.status(200).json(await giveCredit(args));
