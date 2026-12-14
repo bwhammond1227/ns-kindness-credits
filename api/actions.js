@@ -1,3 +1,6 @@
+import crypto from "node:crypto";
+import fs from "node:fs";
+
 // NS Kindness Credits v2 — shared board API (Vercel port).
 //
 // This is the production server from the hardened v2 build, ported 1:1
@@ -150,7 +153,6 @@ async function loadDoc() {
   }
   if (!memDoc) {
     try {
-      const fs = require("fs");
       memDoc = JSON.parse(fs.readFileSync("/tmp/ns-kindness-credits-v2.json", "utf8"));
     } catch (e) {
       memDoc = seed();
@@ -172,7 +174,7 @@ async function saveDoc(doc) {
   }
   memDoc = doc;
   try {
-    require("fs").writeFileSync("/tmp/ns-kindness-credits-v2.json", JSON.stringify(doc));
+    fs.writeFileSync("/tmp/ns-kindness-credits-v2.json", JSON.stringify(doc));
   } catch (e) { /* in-memory only */ }
 }
 
@@ -182,7 +184,6 @@ async function saveDoc(doc) {
 // JWKS is cached for an hour; a kid miss forces one refetch for key
 // rotation. Issuer / audience / expiry are checked, the signature is
 // verified with Node's built-in crypto, and the fid comes from `sub`.
-const crypto = require("crypto");
 const QA_ISSUER = "https://auth.farcaster.xyz";
 const QA_JWKS_URL = QA_ISSUER + "/.well-known/jwks.json";
 // Quick Auth tokens are scoped to the app domain in the `aud` claim.
@@ -648,7 +649,7 @@ async function recordTip(args) {
 }
 
 // ---------- handler ----------
-module.exports = async (req, res) => {
+export default async (req, res) => {
   try {
     if (req.method !== "POST") {
       return res.status(405).json({ error: "Method not allowed." });
