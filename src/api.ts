@@ -3,10 +3,11 @@
 // In the Muse artifact build this module was generated from the server
 // actions by @hatch/space-sdk. The Vercel port keeps the exact same call
 // surface — api.getBoard({}), api.searchUsers({ query }),
-// api.giveCredit({...}), api.recordTip({...}) — implemented as a POST to
-// /api/actions with { action, args }. Response shapes are identical to
-// the artifact's server actions (see server/src/actions.ts, the
-// canonical TypeScript source this port mirrors).
+// api.getRecipientWallets({ fid }), api.giveCredit({...}),
+// api.recordTip({...}) — implemented as a POST to /api/actions with
+// { action, args }. Response shapes are identical to the artifact's
+// server actions (see server/src/actions.ts, the canonical TypeScript
+// source this port mirrors).
 
 export interface Credit {
   id: number;
@@ -69,6 +70,14 @@ export interface WriteResult {
   duplicate: boolean;
 }
 
+export interface RecipientWallets {
+  fid: number;
+  username: string | null;
+  // Ethereum addresses this account has verified on Farcaster, in the
+  // order Warpcast reports them; empty when it has none.
+  addresses: string[];
+}
+
 async function call<T>(action: string, args: Record<string, unknown>): Promise<T> {
   const res = await fetch("/api/actions", {
     method: "POST",
@@ -93,6 +102,8 @@ export const api = {
   getBoard: (_args: Record<string, never>) => call<Board>("getBoard", {}),
   searchUsers: (args: { query: string }) =>
     call<{ users: SearchUserResult[] }>("searchUsers", args),
+  getRecipientWallets: (args: { fid: number }) =>
+    call<RecipientWallets>("getRecipientWallets", args),
   giveCredit: (args: {
     auth: { token: string };
     recipientFid: number;

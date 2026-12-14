@@ -24,6 +24,8 @@ function SafeAreaTopScrim() {
 import {
 Backpack,
 BadgeCheck,
+ChevronDown,
+ChevronUp,
 Clock,
 ExternalLink,
 Gift,
@@ -453,6 +455,51 @@ export function App() {
   } | null>(null);
   const [recording, setRecording] = useState(false);
 
+  // ----- recipient's verified Farcaster wallets (tip address auto-fill) -----
+  // The server resolves the picked person's verified Ethereum addresses
+  // from their Farcaster account; the tip address pre-fills with the
+  // first one. The giver can pick another verified address from the
+  // list or replace the field with a pasted address — a hand-typed
+  // address is never overwritten by the auto-fill.
+  const [tipAddrExpanded, setTipAddrExpanded] = useState(false);
+  const [tipAddrTouched, setTipAddrTouched] = useState(false);
+  const recipientWallets = useQuery({
+    queryKey: ["recipientWallets", recipient?.fid ?? 0],
+    queryFn: () => api.getRecipientWallets({ fid: recipient!.fid }),
+    enabled: recipient !== null,
+  });
+  const verifiedAddrs = useMemo(
+    () => recipientWallets.data?.addresses ?? [],
+    [recipientWallets.data],
+  );
+  const tipAddrTrimmed = tipAddress.trim();
+  const tipAddrIsVerified =
+    tipAddrTrimmed !== "" &&
+    verifiedAddrs.some((a) => a.toLowerCase() === tipAddrTrimmed.toLowerCase());
+
+  const lastWalletFid = useRef<number | null>(null);
+  useEffect(() => {
+    if (!recipient) {
+      lastWalletFid.current = null;
+      return;
+    }
+    if (lastWalletFid.current !== recipient.fid) {
+      // A different person was picked: reset the tip address so it can
+      // only ever hold this person's wallet (or a fresh paste).
+      lastWalletFid.current = recipient.fid;
+      setTipAddrTouched(false);
+      setTipAddrExpanded(false);
+      setTipAddress("");
+    }
+    if (!tipAddrTouched && verifiedAddrs.length > 0) {
+      setTipAddress((current) =>
+        verifiedAddrs.some((a) => a.toLowerCase() === current.trim().toLowerCase())
+          ? current
+          : verifiedAddrs[0]!,
+      );
+    }
+  }, [recipient, verifiedAddrs, tipAddrTouched]);
+
   const tipPresets = tipToken === "USDC" ? ["1", "5", "10"] : ["0.001", "0.005", "0.01"];
   const activePreset = tipPresets.includes(tipPreset) ? tipPreset : tipPresets[1]!;
   const tipAmount = tipCustom.trim() || activePreset;
@@ -556,6 +603,10 @@ export function App() {
         "That doesn't look like a wallet address — it starts with 0x and is 42 characters long. Ask them for their Base address and paste it in.",
         true,
       );
+      return;
+    }
+    if (fcUser && recipient.fid === fcUser.fid) {
+      sayTip("Nice try — you can't tip yourself. That's the one rule.", true);
       return;
     }
     if (walletAccount && addr.toLowerCase() === walletAccount.toLowerCase()) {
@@ -946,6 +997,96 @@ export function App() {
                 <label htmlFor="tipAddr" className="block text-sm font-bold mb-1.5">
                   Their wallet address (Base)
                 </label>
+                {!recipient ? (
+                  <p className="m-0 mb-2 text-sm" style={{ color: "var(--dim)" }}>
+                    Pick who you're thanking above — if they've verified a wallet on Farcaster,
+                    it fills in here automatically.
+                  </p>
+                ) : recipientWallets.isPending ? (
+                  <p className="m-0 mb-2 text-sm" style={{ color: "var(--dim)" }}>
+                    Looking up their verified Farcaster wallet…
+                  </p>
+                ) : verifiedAddrs.length > 0 ? (
+                  <div className="mb-2">
+                    {tipAddrIsVerified ? (
+                      <p className="m-0 text-sm">
+                        Sending to{" "}
+                        <b>
+                          {recipient.username
+                            ? `@${recipient.username}`
+                            : personName(recipient.displayName, recipient.username, recipient.fid)}
+                        </b>
+                        's verified Farcaster wallet{" "}
+                        <span className="font-mono font-bold">({shortAddr(tipAddrTrimmed)})</span>
+                      </p>
+                    ) : (
+                      <p className="m-0 text-sm" style={{ color: "var(--dim)" }}>
+                        You've replaced the auto-filled address — the tip goes to whatever
+                        address is in the box below. Double-check it before sending.
+                      </p>
+                    )}
+                    <button
+                      type="button"
+                      aria-expanded={tipAddrExpanded}
+                      onClick={() => setTipAddrExpanded((v) => !v)}
+                      className="inline-flex items-center gap-1 text-sm font-bold underline mt-0.5"
+                      style={{ color: "var(--accent)" }}
+                    >
+                      {tipAddrExpanded ? "Hide full address" : "Show full address"}
+                      {tipAddrExpanded ? <ChevronUp size={14} /> : <ChevronDown size={14} />}
+                    </button>
+                    {tipAddrExpanded ? (
+                      <p
+                        className="m-0 mt-1 text-xs font-mono break-all rounded-lg px-2 py-1.5"
+                        style={{ background: "var(--bg)", border: "1px solid var(--border)" }}
+                      >
+                        {tipAddrTrimmed || "—"}
+                      </p>
+                    ) : null}
+                    {verifiedAddrs.length > 1 ? (
+                      <div className="mt-2">
+                        <span
+                          className="block text-xs font-bold mb-1"
+                          style={{ color: "var(--dim)" }}
+                        >
+                          They have {verifiedAddrs.length} verified wallets — tap to use a
+                          different one
+                        </span>
+                        <div className="flex flex-wrap gap-1.5">
+                          {verifiedAddrs.map((a) => {
+                            const selected = a.toLowerCase() === tipAddrTrimmed.toLowerCase();
+                            return (
+                              <button
+                                key={a}
+                                type="button"
+                                aria-pressed={selected}
+                                aria-label={`Use verified wallet ${a}`}
+                                onClick={() => setTipAddress(a)}
+                                className="rounded-full px-3 py-1.5 text-xs font-bold font-mono"
+                                style={{
+                                  background: selected ? "var(--accent)" : "var(--bg)",
+                                  color: selected ? "var(--on-accent)" : "var(--text)",
+                                  border: `1px solid ${selected ? "var(--accent)" : "var(--border)"}`,
+                                }}
+                              >
+                                {shortAddr(a)}
+                              </button>
+                            );
+                          })}
+                        </div>
+                      </div>
+                    ) : null}
+                  </div>
+                ) : (
+                  <p
+                    className="m-0 mb-2 text-sm rounded-xl px-3 py-2"
+                    style={{ background: "var(--gold-soft)", color: "var(--text)" }}
+                  >
+                    {personName(recipient.displayName, recipient.username, recipient.fid)} hasn't
+                    verified a wallet on Farcaster, so there's nothing to auto-fill — ask them
+                    for their Base address and paste it below.
+                  </p>
+                )}
                 <input
                   maxLength={42}
                   id="tipAddr"
@@ -954,7 +1095,10 @@ export function App() {
                   spellCheck={false}
                   placeholder="0x…"
                   value={tipAddress}
-                  onChange={(e) => setTipAddress(e.target.value)}
+                  onChange={(e) => {
+                    setTipAddress(e.target.value);
+                    setTipAddrTouched(true);
+                  }}
                   className="w-full rounded-xl px-3 py-2.5 text-[15px] font-mono"
                   style={{ background: "var(--bg)", border: "1px solid var(--border)", color: "var(--text)" }}
                 />
