@@ -152,7 +152,7 @@ export interface EthProvider {
 type MiniAppSdk = {
   quickAuth?: { getToken?: () => Promise<{ token: string }> };
   actions?: {
-    composeCast?: (args: { text: string }) => unknown;
+    composeCast?: (args: { text: string; embeds?: string[] }) => unknown;
     ready?: () => unknown;
   };
   wallet?: { getEthereumProvider?: () => Promise<EthProvider | null | undefined> };
@@ -229,20 +229,26 @@ export async function getQuickAuthToken(force = false): Promise<string | null> {
   }
 }
 
-// Opens the Farcaster composer with the text; falls back to the
-// Warpcast compose URL in a plain browser.
+// The app's own home URL. Every "Cast it" cast attaches it as an embed
+// so the cast renders the NS Kindness Credits mini app card (with its
+// launch button) instead of plain text.
+export const APP_HOME_URL = "https://ns-kindness-credits.vercel.app/";
+
+// Opens the Farcaster composer with the text and the app attached as an
+// embed; falls back to the Warpcast compose URL (same embed via the
+// embeds[] parameter) in a plain browser.
 export async function composeCast(text: string): Promise<boolean> {
   const sdk = await sdkWith("actions");
   if (sdk?.actions?.composeCast) {
     try {
-      await sdk.actions.composeCast({ text });
+      await sdk.actions.composeCast({ text, embeds: [APP_HOME_URL] });
       return true;
     } catch {
       // fall through to the web composer
     }
   }
   window.open(
-    `https://warpcast.com/~/compose?text=${encodeURIComponent(text)}`,
+    `https://warpcast.com/~/compose?text=${encodeURIComponent(text)}&embeds[]=${encodeURIComponent(APP_HOME_URL)}`,
     "_blank",
     "noopener",
   );
