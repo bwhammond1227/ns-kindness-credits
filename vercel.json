@@ -1,9 +1,1 @@
-{
-  "redirects": [
-    {
-      "source": "/assets/embed.webp",
-      "destination": "https://placehold.co/1200x630/7C5CFC/FFFFFF/webp?text=Kindness%20Credits",
-      "permanent": false
-    }
-  ]
-}
+{"cleanUrls":true,"headers":[{"headers":[{"key":"Content-Type","value":"application/json"},{"key":"Cache-Control","value":"public, max-age=300"}],"source":"/.well-known/farcaster.json"}]}
