@@ -158,6 +158,7 @@ type MiniAppSdk = {
   wallet?: { getEthereumProvider?: () => Promise<EthProvider | null | undefined> };
 };
 type SdkWindow = Window & {
+  miniapp?: { sdk?: MiniAppSdk };
   sdk?: MiniAppSdk;
   farcaster?: { sdk?: MiniAppSdk };
   ethereum?: EthProvider;
@@ -165,7 +166,10 @@ type SdkWindow = Window & {
 
 function findSdk(): MiniAppSdk | null {
   const w = window as SdkWindow;
-  return w.sdk ?? w.farcaster?.sdk ?? null;
+  // The official SDK's UMD bundle exposes its module namespace as the
+  // global `miniapp`, with the SDK instance at miniapp.sdk — there is
+  // no window.sdk. (Verified against the 0.1.8 bundle on jsDelivr.)
+  return w.miniapp?.sdk ?? w.sdk ?? w.farcaster?.sdk ?? null;
 }
 
 let sdkLoadPromise: Promise<void> | null = null;
