@@ -24,6 +24,7 @@ function SafeAreaTopScrim() {
 import {
 Backpack,
 BadgeCheck,
+Bell,
 ChevronDown,
 ChevronUp,
 Clock,
@@ -41,6 +42,7 @@ X,
 } from "lucide-react";
 import { api, type Board } from "./api";
 import {
+addMiniApp,
 composeCast,
 detectFarcasterUser,
 getEthereumProvider,
@@ -264,6 +266,43 @@ export function App() {
   async function buildAuth(): Promise<AuthPayload | null> {
     const token = await getQuickAuthToken();
     return token ? { token } : null;
+  }
+
+  // ----- "get notified" prompt -----
+  // Shown only inside a Farcaster client (fcUser present): adding the
+  // app is what makes the client send a notification token to the
+  // webhook, which is how a member gets notified when someone thanks
+  // them. It hides for good once the app is added (the host reports
+  // client.added, or the prompt just succeeded) or once dismissed —
+  // the dismissal is remembered in localStorage so it never nags.
+  const [notifDismissed, setNotifDismissed] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem("kc-notif-prompt-dismissed") === "1";
+    } catch {
+      return false;
+    }
+  });
+  const [appAdded, setAppAdded] = useState(false);
+  const showNotifPrompt =
+    fcUser !== null && fcUser.added !== true && !appAdded && !notifDismissed;
+
+  function dismissNotifPrompt() {
+    setNotifDismissed(true);
+    try {
+      localStorage.setItem("kc-notif-prompt-dismissed", "1");
+    } catch {
+      // private mode etc. — the in-session state still hides it
+    }
+  }
+
+  async function handleAddApp() {
+    const ok = await addMiniApp();
+    if (ok) {
+      setAppAdded(true);
+      showToast("Added — you'll get a notification when someone thanks you.");
+    } else {
+      showToast("That add didn't go through — you can add the app from the Farcaster menu instead.");
+    }
   }
 
   // ----- my board row -----
@@ -1239,6 +1278,35 @@ export function App() {
             </div>
           ) : null}
         </form>
+
+        {/* Get notified — only inside Farcaster, only until added or dismissed */}
+        {showNotifPrompt ? (
+          <div
+            className="rounded-2xl px-3.5 py-2.5 mb-3 flex items-center gap-2.5 text-sm"
+            style={{ background: "var(--surface)", border: "1px solid var(--border)" }}
+            aria-label="Get notified when someone thanks you"
+          >
+            <Bell size={16} strokeWidth={2.4} style={{ color: "var(--accent)" }} aria-hidden="true" />
+            <span className="flex-1 leading-snug">Get notified when someone thanks you</span>
+            <button
+              type="button"
+              onClick={() => void handleAddApp()}
+              className="rounded-full px-3.5 py-1.5 font-extrabold text-sm flex-none"
+              style={{ background: "var(--accent)", color: "var(--on-accent)" }}
+            >
+              Add app
+            </button>
+            <button
+              type="button"
+              aria-label="Dismiss the notification prompt"
+              className="rounded-full p-1.5 flex-none"
+              style={{ color: "var(--dim)" }}
+              onClick={dismissNotifPrompt}
+            >
+              <X size={16} />
+            </button>
+          </div>
+        ) : null}
 
         {/* Your score — score, rank, and counts in one slim card */}
         <section

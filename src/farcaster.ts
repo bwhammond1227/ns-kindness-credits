@@ -25,6 +25,10 @@ export interface FarcasterUser {
   username: string;
   displayName?: string;
   pfpUrl?: string;
+  // Whether the viewer has already added this mini app in their
+  // Farcaster client (context.client.added), when the host reports it.
+  // The "get notified" prompt hides itself for members who added it.
+  added?: boolean;
 }
 
 type WireValue = { type?: string; value?: unknown };
@@ -130,6 +134,7 @@ export async function detectFarcasterUser(timeoutMs = 1500): Promise<FarcasterUs
   const context = raw as
     | {
         user?: { fid?: unknown; username?: unknown; displayName?: unknown; pfpUrl?: unknown };
+        client?: { added?: unknown };
       }
     | undefined;
   const user = context?.user;
@@ -140,6 +145,7 @@ export async function detectFarcasterUser(timeoutMs = 1500): Promise<FarcasterUs
     username: user.username.replace(/^@/, ""),
     displayName: typeof user.displayName === "string" ? user.displayName : undefined,
     pfpUrl: typeof user.pfpUrl === "string" ? user.pfpUrl : undefined,
+    added: context?.client?.added === true,
   };
 }
 
@@ -153,6 +159,8 @@ type MiniAppSdk = {
   quickAuth?: { getToken?: () => Promise<{ token: string }> };
   actions?: {
     composeCast?: (args: { text: string; embeds?: string[] }) => unknown;
+    addMiniApp?: () => Promise<unknown>;
+    addFrame?: () => Promise<unknown>;
     ready?: () => unknown;
   };
   wallet?: { getEthereumProvider?: () => Promise<EthProvider | null | undefined> };
@@ -253,6 +261,24 @@ export async function composeCast(text: string): Promise<boolean> {
     "noopener",
   );
   return false;
+}
+
+// Prompts the viewer to add the mini app to their Farcaster client —
+// adding it (with notifications on, the Warpcast default) is what makes
+// the client issue a notification token to the app's webhook, so the
+// member can be notified when someone thanks them. Resolves true when
+// the prompt completed (the app was added); false when the SDK is
+// unavailable (outside a Farcaster client) or the viewer declined.
+export async function addMiniApp(): Promise<boolean> {
+  const sdk = await sdkWith("actions");
+  const add = sdk?.actions?.addMiniApp ?? sdk?.actions?.addFrame;
+  if (!add) return false;
+  try {
+    await add();
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 // The wallet provider for on-chain tips: the Farcaster wallet inside a
