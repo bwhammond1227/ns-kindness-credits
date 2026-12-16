@@ -62,6 +62,15 @@ import fs from "node:fs";
 //   wallet provider, exactly as in the artifact build; the guards
 //   above are what the server itself enforces.
 //
+// Notifications: notification tokens live in the same JSON doc
+// (doc.notificationTokens, keyed by fid). api/webhook.js receives the
+// Farcaster client lifecycle events and stores/deletes tokens via the
+// loadDoc/saveDoc/applyNotificationEvent exports below; giveCredit
+// sends the recipient a notification after a successful write via
+// sendCreditNotification (never allowed to fail the credit; a token
+// the notification endpoint reports as invalid is deleted, a
+// rate-limited one is kept).
+//
 // Storage: one JSON doc at key `kindness-credits:v2`.
 //   1. Upstash Redis REST when KV_REST_API_URL / KV_REST_API_TOKEN
 //      (or the UPSTASH_REDIS_REST_* names) are set — the store pattern
@@ -100,7 +109,19 @@ function sanitizeEthAddresses(raw) {
 }
 
 function seed() {
-  return { credits: [], seq: 0 };
+  return { credits: [], seq: 0, notificationTokens: {} };
+}
+
+// Older stored docs predate notifications — fill in any missing
+// fields so the board and the token store always have their shape.
+function normalizeDoc(doc) {
+  if (!doc || typeof doc !== "object") return seed();
+  if (!Array.isArray(doc.credits)) doc.credits = [];
+  if (typeof doc.seq !== "number") doc.seq = doc.credits.length;
+  if (!doc.notificationTokens || typeof doc.notificationTokens !== "object") {
+    doc.notificationTokens = {};
+  }
+  return doc;
 }
 
 // ---------- storage ----------
@@ -159,12 +180,12 @@ async function blobWrite(token, text) {
 }
 
 let memDoc = null;
-async function loadDoc() {
+export async function loadDoc() {
   const env = redisEnv();
   if (env) {
     const out = await redisCmd(env, ["GET", KEY]);
     if (out && out.result) {
-      try { return JSON.parse(out.result); } catch (e) { /* fall through to seed */ }
+      try { return normalizeDoc(JSON.parse(out.result)); } catch (e) { /* fall through to seed */ }
     }
     const doc = seed();
     await redisCmd(env, ["SET", KEY, JSON.stringify(doc)]);
@@ -174,7 +195,7 @@ async function loadDoc() {
   if (token) {
     const text = await blobRead(token);
     if (text) {
-      try { return JSON.parse(text); } catch (e) { /* fall through to seed */ }
+      try { return normalizeDoc(JSON.parse(text)); } catch (e) { /* fall through to seed */ }
     }
     const doc = seed();
     await blobWrite(token, JSON.stringify(doc));
@@ -187,10 +208,10 @@ async function loadDoc() {
       memDoc = seed();
     }
   }
-  return memDoc;
+  return normalizeDoc(memDoc);
 }
 
-async function saveDoc(doc) {
+export async function saveDoc(doc) {
   const env = redisEnv();
   if (env) {
     await redisCmd(env, ["SET", KEY, JSON.stringify(doc)]);
@@ -534,6 +555,109 @@ function assertNotSelf(caller, recipient) {
   }
 }
 
+// ---------- notifications ----------
+// Farcaster mini app notifications. Tokens live in the same shared
+// doc as the board (doc.notificationTokens, keyed by fid string):
+// api/webhook.js stores them from client events, and giveCredit sends
+// to them after a write. See the artifact's server/src/actions.ts for
+// the canonical description — the logic here matches it 1:1.
+const APP_HOME_URL = "https://ns-kindness-credits.vercel.app/";
+const NOTIFICATION_TITLE = "You got a kindness credit";
+const CATEGORY_LABELS = {
+  helped: "Helped out",
+  ontime: "On time",
+  intro: "Great intro",
+  generous: "Generous",
+  fixed: "Fixed it",
+  gear: "Lent gear",
+  shift: "Covered a shift",
+  tip: "On-chain tip"
+};
+
+// The notification body names the giver and the category, with the
+// note appended only when there is one — e.g.
+// "@bhammond thanked you · Generous — 'Brought me dark chocolate from
+// Georgia'". The spec caps the body at 128 characters.
+function notificationBody(giver, category, note) {
+  const giverLabel = giver.username
+    ? "@" + giver.username
+    : giver.displayName || "Someone";
+  const label = CATEGORY_LABELS[category] || "Kindness";
+  let body = giverLabel + " thanked you · " + label;
+  const trimmed = typeof note === "string" ? note.trim() : "";
+  if (trimmed) body += " — '" + trimmed + "'";
+  return body.length > 128 ? body.slice(0, 127) + "…" : body;
+}
+
+// Applies one decoded webhook event to the token store inside `doc`.
+// Returns true when the doc changed. Unknown events and adds without
+// notificationDetails are valid no-ops.
+export function applyNotificationEvent(doc, fid, event, details) {
+  normalizeDoc(doc);
+  if (event === "miniapp_added" || event === "frame_added" || event === "notifications_enabled") {
+    if (!details || !details.token || !details.url) return false;
+    doc.notificationTokens[String(fid)] = {
+      token: details.token,
+      url: details.url,
+      updatedAt: Date.now()
+    };
+    return true;
+  }
+  if (
+    event === "notifications_disabled" ||
+    event === "miniapp_removed" ||
+    event === "frame_removed"
+  ) {
+    if (doc.notificationTokens[String(fid)]) {
+      delete doc.notificationTokens[String(fid)];
+      return true;
+    }
+  }
+  return false;
+}
+
+// Sends the recipient one mini app notification for a credit that has
+// already been written. Fire-and-forget by contract: every failure is
+// swallowed so the credit itself can never fail because of it. When
+// the notification endpoint lists the token under `invalidTokens`,
+// the stored token is deleted and the doc re-saved; a
+// `rateLimitedTokens` listing leaves the token untouched.
+export async function sendCreditNotification(doc, args) {
+  try {
+    normalizeDoc(doc);
+    const stored = doc.notificationTokens[String(args.recipientFid)];
+    if (!stored) return;
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), 4000);
+    try {
+      const res = await fetch(stored.url, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        signal: ctrl.signal,
+        body: JSON.stringify({
+          notificationId: "kindness-credit-" + args.creditId,
+          title: NOTIFICATION_TITLE,
+          body: notificationBody(args.giver, args.category, args.note),
+          targetUrl: APP_HOME_URL,
+          tokens: [stored.token]
+        })
+      });
+      if (!res.ok) return;
+      const data = await res.json().catch(() => null);
+      const result = data && data.result ? data.result : data;
+      const invalid = result ? result.invalidTokens : null;
+      if (Array.isArray(invalid) && invalid.includes(stored.token)) {
+        delete doc.notificationTokens[String(args.recipientFid)];
+        await saveDoc(doc);
+      }
+    } finally {
+      clearTimeout(timer);
+    }
+  } catch (e) {
+    // A notification must never fail the credit it celebrates.
+  }
+}
+
 // ---------- actions ----------
 // Returns the Ethereum addresses a Farcaster account has verified on
 // Farcaster, so the tip form can pre-fill the recipient's wallet.
@@ -633,6 +757,17 @@ async function giveCredit(args) {
   };
   doc.credits.push(row);
   await saveDoc(doc);
+  // Notify the recipient if they've added the app and enabled
+  // notifications. Strictly after the write; sendCreditNotification
+  // swallows every error, so a failed notification never fails the
+  // credit.
+  await sendCreditNotification(doc, {
+    creditId: row.id,
+    recipientFid: recipient.fid,
+    giver: { username: caller.username, displayName: caller.displayName },
+    category: args.category,
+    note
+  });
   return { creditId: row.id, duplicate: false };
 }
 
