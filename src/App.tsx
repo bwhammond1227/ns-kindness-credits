@@ -36,6 +36,7 @@ Bell,
 ChevronDown,
 ChevronUp,
 Clock,
+Coins,
 ExternalLink,
 Gift,
 Handshake,
@@ -210,6 +211,17 @@ function ProfileLink({
       {children}
     </a>
   );
+}
+
+// Per-asset tip totals, e.g. "25 USDC + 0.05 ETH". Assets are listed
+// in their own units and never merged or converted to a USD figure —
+// each total is the real sum of recorded tips in that asset. Returns
+// "" when both totals are zero.
+function formatTipTotals(usdcTotal: string, ethTotal: string): string {
+  const parts: string[] = [];
+  if (usdcTotal !== "0") parts.push(`${usdcTotal} USDC`);
+  if (ethTotal !== "0") parts.push(`${ethTotal} ETH`);
+  return parts.join(" + ");
 }
 
 function relativeTime(iso: string): string {
@@ -826,6 +838,11 @@ export function App() {
   const myReceived = myPerson?.received ?? 0;
   const myGiven = myPerson?.given ?? 0;
   const myGivenWeek = myPerson?.givenThisWeek ?? 0;
+  const myTipped = myPerson ? formatTipTotals(myPerson.tippedUsdc, myPerson.tippedEth) : "";
+  const kindnessPaid = board.data?.kindnessPaid ?? null;
+  const kindnessPaidTotals = kindnessPaid
+    ? formatTipTotals(kindnessPaid.usdcTotal, kindnessPaid.ethTotal)
+    : "";
   const nextTierLabel = myTier.next ? tierLabelAt(myTier.next) : null;
 
   return (
@@ -1445,11 +1462,40 @@ export function App() {
               </div>
             ))}
           </div>
+          {myTipped ? (
+            <p className="m-0 mt-2.5 text-sm flex items-center gap-1.5">
+              <Wallet size={14} strokeWidth={2.4} style={{ color: "var(--gold)" }} aria-hidden="true" />
+              <span>
+                You've tipped <b>{myTipped}</b> in real money.
+              </span>
+            </p>
+          ) : null}
           <p className="m-0 mt-2.5 text-sm" style={{ color: "var(--dim)" }}>
             1,000 base + 50 per credit received + 20 per credit given. It only goes up — no
             streaks to lose, no score to defend.
           </p>
         </section>
+
+        {/* Kindness paid — the whole community's real tipped total */}
+        {kindnessPaid ? (
+          <div
+            className="rounded-2xl px-3.5 py-2.5 mb-3 flex items-center gap-2 text-sm"
+            style={{ background: "var(--surface)", border: "1px solid var(--border)" }}
+            aria-label="Kindness paid through the app"
+          >
+            <Coins size={16} strokeWidth={2.4} style={{ color: "var(--gold)" }} aria-hidden="true" />
+            {kindnessPaid.tipCount > 0 ? (
+              <span>
+                <b>Kindness paid:</b> {kindnessPaidTotals} across {kindnessPaid.tipCount}{" "}
+                {kindnessPaid.tipCount === 1 ? "tip" : "tips"}
+              </span>
+            ) : (
+              <span>
+                <b>Kindness paid:</b> $0 in tips so far — be the first
+              </span>
+            )}
+          </div>
+        ) : null}
 
         {/* Standings */}
         <section

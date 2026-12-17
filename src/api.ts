@@ -42,6 +42,10 @@ export interface Person {
   receivedThisWeek: number;
   givenThisWeek: number;
   score: number;
+  // Real money this person has tipped through the app, per asset, as
+  // exact decimal strings ("0" when they have never tipped that asset).
+  tippedEth: string;
+  tippedUsdc: string;
 }
 
 export interface Board {
@@ -56,6 +60,14 @@ export interface Board {
     count: number;
   }[];
   totalCredits: number;
+  // Community "kindness paid": real ETH and USDC tipped through the
+  // app, summed per asset from the recorded tip rows (never converted
+  // between assets); tipCount counts tip credits only.
+  kindnessPaid: {
+    tipCount: number;
+    ethTotal: string;
+    usdcTotal: string;
+  };
 }
 
 export interface SearchUserResult {
