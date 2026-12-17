@@ -1,4 +1,12 @@
-import { useEffect, useMemo, useRef, useState, type FormEvent, type ReactNode } from "react";
+import {
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type CSSProperties,
+  type FormEvent,
+  type ReactNode,
+} from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 
 // Packaging note (Vercel export): in the Muse artifact build this import
@@ -47,6 +55,9 @@ composeCast,
 detectFarcasterUser,
 getEthereumProvider,
 getQuickAuthToken,
+isInFarcasterHost,
+openFarcasterProfile,
+profileUrlFor,
 type EthProvider,
 type FarcasterUser,
 } from "./farcaster";
@@ -144,6 +155,60 @@ function Avatar({
     >
       {initials(name)}
     </span>
+  );
+}
+
+// A person's name/avatar as a real link to their Farcaster profile.
+// The anchor always carries the profile URL (href + new tab), so in a
+// plain browser it behaves like any link; inside a Farcaster client
+// the tap is intercepted and routed through openFarcasterProfile
+// (SDK viewProfile by fid, openUrl fallback). When a person has
+// neither a username nor a fid there is no profile to open and the
+// content renders as plain text. Interactive neighbours (the clear
+// button on the picked-recipient chip, the Cast it / tip controls)
+// always stay OUTSIDE this element — links never wrap buttons.
+function ProfileLink({
+  fid,
+  username,
+  name,
+  children,
+  className,
+  style,
+}: {
+  fid: number | null;
+  username: string | null;
+  name: string;
+  children: ReactNode;
+  className?: string;
+  style?: CSSProperties;
+}) {
+  const url = profileUrlFor(username, fid);
+  if (!url) {
+    return (
+      <span className={className} style={style}>
+        {children}
+      </span>
+    );
+  }
+  return (
+    <a
+      href={url}
+      target="_blank"
+      rel="noopener noreferrer"
+      aria-label={`View ${name} on Farcaster`}
+      title={`View ${name} on Farcaster`}
+      onClick={(e) => {
+        // Outside a Farcaster client the anchor itself opens the
+        // profile in a new tab — only intercept inside a client.
+        if (!isInFarcasterHost()) return;
+        e.preventDefault();
+        void openFarcasterProfile({ fid, username });
+      }}
+      className={className}
+      style={{ color: "inherit", textDecoration: "none", ...style }}
+    >
+      {children}
+    </a>
   );
 }
 
@@ -345,6 +410,7 @@ export function App() {
   const [formError, setFormError] = useState<string | null>(null);
   const [lastGiven, setLastGiven] = useState<{
     creditId: number;
+    fid: number;
     name: string;
     username: string | null;
     catLabel: string;
@@ -381,6 +447,7 @@ export function App() {
       const before = standings.find((p) => p.fid === recipient.fid)?.score ?? 1000;
       setLastGiven({
         creditId: result.creditId,
+        fid: recipient.fid,
         name: personName(recipient.displayName, recipient.username, recipient.fid),
         username: recipient.username,
         catLabel: cat.label,
@@ -794,15 +861,23 @@ export function App() {
             </p>
           ) : fcUser ? (
             <p className="m-0 flex items-center gap-2 flex-wrap">
-              <Avatar
+              <span>Signed in as</span>
+              <ProfileLink
+                fid={fcUser.fid}
+                username={fcUser.username}
                 name={fcUser.displayName ?? fcUser.username}
-                pfpUrl={fcUser.pfpUrl ?? null}
-                size={26}
-              />
-              <span>
-                Signed in as <b>{fcUser.displayName ?? fcUser.username}</b>{" "}
-                <span style={{ color: "var(--dim)" }}>@{fcUser.username}</span>
-              </span>
+                className="inline-flex items-center gap-2 min-w-0"
+              >
+                <Avatar
+                  name={fcUser.displayName ?? fcUser.username}
+                  pfpUrl={fcUser.pfpUrl ?? null}
+                  size={26}
+                />
+                <span>
+                  <b>{fcUser.displayName ?? fcUser.username}</b>{" "}
+                  <span style={{ color: "var(--dim)" }}>@{fcUser.username}</span>
+                </span>
+              </ProfileLink>
               <span
                 className="inline-flex items-center gap-1 text-[11px] font-extrabold uppercase tracking-wide px-1.5 py-0.5 rounded-full"
                 style={{ background: "var(--surface-alt)", color: "var(--accent)" }}
@@ -818,6 +893,35 @@ export function App() {
             </p>
           )}
         </div>
+
+        {/* Get notified — only inside Farcaster, only until added or dismissed */}
+        {showNotifPrompt ? (
+          <div
+            className="rounded-2xl px-3.5 py-2.5 mb-3 flex items-center gap-2.5 text-sm"
+            style={{ background: "var(--surface)", border: "1px solid var(--border)" }}
+            aria-label="Get notified when someone thanks you"
+          >
+            <Bell size={16} strokeWidth={2.4} style={{ color: "var(--accent)" }} aria-hidden="true" />
+            <span className="flex-1 leading-snug">Get notified when someone thanks you</span>
+            <button
+              type="button"
+              onClick={() => void handleAddApp()}
+              className="rounded-full px-3.5 py-1.5 font-extrabold text-sm flex-none"
+              style={{ background: "var(--accent)", color: "var(--on-accent)" }}
+            >
+              Add app
+            </button>
+            <button
+              type="button"
+              aria-label="Dismiss the notification prompt"
+              className="rounded-full p-1.5 flex-none"
+              style={{ color: "var(--dim)" }}
+              onClick={dismissNotifPrompt}
+            >
+              <X size={16} />
+            </button>
+          </div>
+        ) : null}
 
         {/* Give a credit */}
         <form
@@ -841,21 +945,28 @@ export function App() {
               className="flex items-center gap-2.5 rounded-xl px-3 py-2"
               style={{ background: "var(--surface-alt)", border: "1px solid var(--border)" }}
             >
-              <Avatar
+              <ProfileLink
+                fid={recipient.fid}
+                username={recipient.username}
                 name={personName(recipient.displayName, recipient.username, recipient.fid)}
-                pfpUrl={recipient.pfpUrl}
-                size={34}
-              />
-              <span className="flex-1 min-w-0">
-                <b className="block truncate">
-                  {personName(recipient.displayName, recipient.username, recipient.fid)}
-                </b>
-                {recipient.username ? (
-                  <span className="text-xs font-bold" style={{ color: "var(--dim)" }}>
-                    @{recipient.username}
-                  </span>
-                ) : null}
-              </span>
+                className="flex items-center gap-2.5 flex-1 min-w-0"
+              >
+                <Avatar
+                  name={personName(recipient.displayName, recipient.username, recipient.fid)}
+                  pfpUrl={recipient.pfpUrl}
+                  size={34}
+                />
+                <span className="flex-1 min-w-0">
+                  <b className="block truncate">
+                    {personName(recipient.displayName, recipient.username, recipient.fid)}
+                  </b>
+                  {recipient.username ? (
+                    <span className="text-xs font-bold" style={{ color: "var(--dim)" }}>
+                      @{recipient.username}
+                    </span>
+                  ) : null}
+                </span>
+              </ProfileLink>
               <button
                 type="button"
                 aria-label="Clear the picked person"
@@ -1264,8 +1375,17 @@ export function App() {
               style={{ background: "var(--gold-soft)" }}
             >
               <p className="m-0 text-sm flex-1 min-w-[200px]">
-                Credit sent to <b>{lastGiven.name}</b> — their Social Credit Score™ just went up +50
-                to {lastGiven.score}. Cast it so they see it twice?
+                Credit sent to{" "}
+                <ProfileLink
+                  fid={lastGiven.fid}
+                  username={lastGiven.username}
+                  name={lastGiven.name}
+                  className="inline-flex"
+                >
+                  <b>{lastGiven.name}</b>
+                </ProfileLink>{" "}
+                — their Social Credit Score™ just went up +50 to {lastGiven.score}. Cast it so
+                they see it twice?
               </p>
               <button
                 type="button"
@@ -1278,35 +1398,6 @@ export function App() {
             </div>
           ) : null}
         </form>
-
-        {/* Get notified — only inside Farcaster, only until added or dismissed */}
-        {showNotifPrompt ? (
-          <div
-            className="rounded-2xl px-3.5 py-2.5 mb-3 flex items-center gap-2.5 text-sm"
-            style={{ background: "var(--surface)", border: "1px solid var(--border)" }}
-            aria-label="Get notified when someone thanks you"
-          >
-            <Bell size={16} strokeWidth={2.4} style={{ color: "var(--accent)" }} aria-hidden="true" />
-            <span className="flex-1 leading-snug">Get notified when someone thanks you</span>
-            <button
-              type="button"
-              onClick={() => void handleAddApp()}
-              className="rounded-full px-3.5 py-1.5 font-extrabold text-sm flex-none"
-              style={{ background: "var(--accent)", color: "var(--on-accent)" }}
-            >
-              Add app
-            </button>
-            <button
-              type="button"
-              aria-label="Dismiss the notification prompt"
-              className="rounded-full p-1.5 flex-none"
-              style={{ color: "var(--dim)" }}
-              onClick={dismissNotifPrompt}
-            >
-              <X size={16} />
-            </button>
-          </div>
-        ) : null}
 
         {/* Your score — score, rank, and counts in one slim card */}
         <section
@@ -1360,6 +1451,100 @@ export function App() {
           </p>
         </section>
 
+        {/* Standings */}
+        <section
+          className="rounded-2xl p-3.5 mb-3"
+          style={{ background: "var(--surface)", border: "1px solid var(--border)" }}
+          aria-label="Social credit standings"
+        >
+          <h2 className="text-[15px] font-extrabold m-0 mb-1 flex items-center gap-2">
+            <Trophy size={16} strokeWidth={2.4} style={{ color: "var(--gold)" }} />
+            Social Credit Standings
+          </h2>
+          <p className="m-0 mb-2.5 text-sm" style={{ color: "var(--dim)" }}>
+            The official* ranking of kindness. <i>*Not official. Not enforced. Pure bragging rights.</i>
+          </p>
+          {board.isPending ? (
+            <p className="m-0 text-sm" style={{ color: "var(--dim)" }}>
+              Loading the board…
+            </p>
+          ) : board.isError ? (
+            <p className="m-0 text-sm" style={{ color: "var(--danger)" }} role="alert">
+              The board didn't load — pull to retry in a moment.
+            </p>
+          ) : standings.length === 0 ? (
+            <p className="m-0 text-sm" style={{ color: "var(--dim)" }}>
+              No credits yet — the standings start with the first thank-you.
+            </p>
+          ) : (
+            <div>
+              {standings.map((person, idx) => {
+                const isMe =
+                  (fcUser && person.fid === fcUser.fid) ||
+                  (myPerson !== null && person.key === myPerson.key && myPerson.key !== "me");
+                return (
+                  <div
+                    key={person.key}
+                    className="flex items-center gap-2.5 py-2"
+                    style={{
+                      borderTop: idx === 0 ? "none" : "1px solid var(--border)",
+                      background: isMe ? "var(--surface-alt)" : "transparent",
+                      borderRadius: isMe ? 10 : 0,
+                      paddingLeft: isMe ? 6 : 0,
+                      paddingRight: isMe ? 6 : 0,
+                    }}
+                  >
+                    <span
+                      className="w-[26px] h-[26px] flex-none rounded-full flex items-center justify-center text-xs font-extrabold"
+                      style={{
+                        background: idx < 3 ? "var(--gold-coin)" : "var(--bg)",
+                        color: idx < 3 ? "#5C3D00" : "var(--dim)",
+                      }}
+                    >
+                      {idx + 1}
+                    </span>
+                    <ProfileLink
+                      fid={person.fid}
+                      username={person.username}
+                      name={personName(person.displayName, person.username, person.fid)}
+                      className="flex items-center gap-2.5 flex-1 min-w-0"
+                    >
+                      <Avatar
+                        name={personName(person.displayName, person.username, person.fid)}
+                        pfpUrl={person.pfpUrl}
+                        size={34}
+                      />
+                      <span className="flex-1 min-w-0">
+                        <b className="block text-sm leading-snug">
+                          {personName(person.displayName, person.username, person.fid)}
+                        </b>
+                        <span className="text-xs font-bold block leading-snug" style={{ color: "var(--dim)" }}>
+                          {tierLabelAt(person.score)} · {person.received} received · {person.given} given
+                        </span>
+                      </span>
+                    </ProfileLink>
+                    <span className="text-right flex-none">
+                      <b className="block text-lg leading-none">{person.score}</b>
+                      <span
+                        className="text-[11px] font-extrabold uppercase"
+                        style={{ color: "var(--gold)", letterSpacing: "0.04em" }}
+                      >
+                        credit score
+                      </span>
+                    </span>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+          <p className="m-0 mt-3 text-sm leading-snug" style={{ color: "var(--dim)" }}>
+            <b style={{ color: "var(--text)" }}>The rules (all of them):</b> Scores only go up.
+            There are no deductions, no penalties, and no way to lose points — not for being late,
+            not for anything. The only way to climb is to be kind or be thanked. Yes, giving counts
+            too, because givers should win as well.
+          </p>
+        </section>
+
         {/* Recent kindness feed */}
         <div className="flex items-baseline justify-between mt-5 mb-2 px-0.5">
           <h2 className="text-[17px] font-extrabold m-0">Recent kindness</h2>
@@ -1399,13 +1584,32 @@ export function App() {
                     border: `1px solid ${mine ? "var(--accent)" : "var(--border)"}`,
                   }}
                 >
-                  <div className="flex items-center gap-2.5">
-                    <Avatar name={giverName} pfpUrl={credit.giverPfpUrl} size={36} />
-                    <span className="flex-1 min-w-0 text-[15px] leading-snug">
-                      <b>{giverName}</b> thanked{" "}
+                  <div className="flex items-center gap-x-2 gap-y-1 flex-wrap text-[15px] leading-snug">
+                    <ProfileLink
+                      fid={credit.giverFid}
+                      username={credit.giverUsername}
+                      name={giverName}
+                      className="inline-flex items-center gap-2.5 min-w-0"
+                    >
+                      <Avatar name={giverName} pfpUrl={credit.giverPfpUrl} size={36} />
+                      <b>{giverName}</b>
+                    </ProfileLink>
+                    <span>thanked</span>
+                    <ProfileLink
+                      fid={credit.recipientFid}
+                      username={credit.recipientUsername}
+                      name={recipientName}
+                      className="inline-flex min-w-0"
+                    >
                       <b>{recipientName}</b>
-                    </span>
-                    <Heart size={17} style={{ color: "var(--gold-coin)" }} fill="currentColor" aria-hidden="true" />
+                    </ProfileLink>
+                    <Heart
+                      size={17}
+                      className="ml-auto flex-none"
+                      style={{ color: "var(--gold-coin)" }}
+                      fill="currentColor"
+                      aria-hidden="true"
+                    />
                   </div>
                   <span
                     className="inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 text-xs font-extrabold mt-2"
@@ -1485,8 +1689,11 @@ export function App() {
           <div className="flex flex-wrap gap-1.5">
             {mostThanked.length ? (
               mostThanked.map((t) => (
-                <span
+                <ProfileLink
                   key={t.key}
+                  fid={t.fid}
+                  username={t.username}
+                  name={personName(t.displayName, t.username, t.fid)}
                   className="inline-flex items-center gap-2 rounded-full pl-1 pr-3 py-1 text-sm font-bold"
                   style={{ background: "var(--bg)", border: "1px solid var(--border)" }}
                 >
@@ -1496,7 +1703,7 @@ export function App() {
                     size={24}
                   />
                   {personName(t.displayName, t.username, t.fid)} <b>×{t.count}</b>
-                </span>
+                </ProfileLink>
               ))
             ) : (
               <span className="text-sm" style={{ color: "var(--dim)" }}>
@@ -1507,93 +1714,6 @@ export function App() {
           <p className="m-0 mt-2.5 text-sm" style={{ color: "var(--dim)" }}>
             Not a leaderboard — just who's been getting thanked lately. Real credits from the last 7
             days.
-          </p>
-        </section>
-
-        {/* Standings */}
-        <section
-          className="rounded-2xl p-3.5 mb-3"
-          style={{ background: "var(--surface)", border: "1px solid var(--border)" }}
-          aria-label="Social credit standings"
-        >
-          <h2 className="text-[15px] font-extrabold m-0 mb-1 flex items-center gap-2">
-            <Trophy size={16} strokeWidth={2.4} style={{ color: "var(--gold)" }} />
-            Social Credit Standings
-          </h2>
-          <p className="m-0 mb-2.5 text-sm" style={{ color: "var(--dim)" }}>
-            The official* ranking of kindness. <i>*Not official. Not enforced. Pure bragging rights.</i>
-          </p>
-          {board.isPending ? (
-            <p className="m-0 text-sm" style={{ color: "var(--dim)" }}>
-              Loading the board…
-            </p>
-          ) : board.isError ? (
-            <p className="m-0 text-sm" style={{ color: "var(--danger)" }} role="alert">
-              The board didn't load — pull to retry in a moment.
-            </p>
-          ) : standings.length === 0 ? (
-            <p className="m-0 text-sm" style={{ color: "var(--dim)" }}>
-              No credits yet — the standings start with the first thank-you.
-            </p>
-          ) : (
-            <div>
-              {standings.map((person, idx) => {
-                const isMe =
-                  (fcUser && person.fid === fcUser.fid) ||
-                  (myPerson !== null && person.key === myPerson.key && myPerson.key !== "me");
-                return (
-                  <div
-                    key={person.key}
-                    className="flex items-center gap-2.5 py-2"
-                    style={{
-                      borderTop: idx === 0 ? "none" : "1px solid var(--border)",
-                      background: isMe ? "var(--surface-alt)" : "transparent",
-                      borderRadius: isMe ? 10 : 0,
-                      paddingLeft: isMe ? 6 : 0,
-                      paddingRight: isMe ? 6 : 0,
-                    }}
-                  >
-                    <span
-                      className="w-[26px] h-[26px] flex-none rounded-full flex items-center justify-center text-xs font-extrabold"
-                      style={{
-                        background: idx < 3 ? "var(--gold-coin)" : "var(--bg)",
-                        color: idx < 3 ? "#5C3D00" : "var(--dim)",
-                      }}
-                    >
-                      {idx + 1}
-                    </span>
-                    <Avatar
-                      name={personName(person.displayName, person.username, person.fid)}
-                      pfpUrl={person.pfpUrl}
-                      size={34}
-                    />
-                    <span className="flex-1 min-w-0">
-                      <b className="block text-sm leading-snug">
-                        {personName(person.displayName, person.username, person.fid)}
-                      </b>
-                      <span className="text-xs font-bold block leading-snug" style={{ color: "var(--dim)" }}>
-                        {tierLabelAt(person.score)} · {person.received} received · {person.given} given
-                      </span>
-                    </span>
-                    <span className="text-right flex-none">
-                      <b className="block text-lg leading-none">{person.score}</b>
-                      <span
-                        className="text-[11px] font-extrabold uppercase"
-                        style={{ color: "var(--gold)", letterSpacing: "0.04em" }}
-                      >
-                        credit score
-                      </span>
-                    </span>
-                  </div>
-                );
-              })}
-            </div>
-          )}
-          <p className="m-0 mt-3 text-sm leading-snug" style={{ color: "var(--dim)" }}>
-            <b style={{ color: "var(--text)" }}>The rules (all of them):</b> Scores only go up.
-            There are no deductions, no penalties, and no way to lose points — not for being late,
-            not for anything. The only way to climb is to be kind or be thanked. Yes, giving counts
-            too, because givers should win as well.
           </p>
         </section>
 

@@ -107,6 +107,16 @@ function hostCall(message: Record<string, unknown>, timeoutMs: number): Promise<
   });
 }
 
+// Set once detectFarcasterUser has actually heard back from a
+// Farcaster host with a signed-in user. Profile links consult this:
+// inside a client they intercept the tap and use the SDK's native
+// profile view; outside, they leave the anchor alone so it opens the
+// profile URL in a new tab exactly like a normal link.
+let hostDetected = false;
+export function isInFarcasterHost(): boolean {
+  return hostDetected;
+}
+
 /**
  * Detects the Farcaster user viewing this app, or returns null when the
  * app is not running inside a Farcaster host. Also sends the host the
@@ -140,6 +150,7 @@ export async function detectFarcasterUser(timeoutMs = 1500): Promise<FarcasterUs
   const user = context?.user;
   if (!user || typeof user.fid !== "number") return null;
   if (typeof user.username !== "string" || user.username.trim() === "") return null;
+  hostDetected = true;
   return {
     fid: user.fid,
     username: user.username.replace(/^@/, ""),
@@ -161,6 +172,8 @@ type MiniAppSdk = {
     composeCast?: (args: { text: string; embeds?: string[] }) => unknown;
     addMiniApp?: () => Promise<unknown>;
     addFrame?: () => Promise<unknown>;
+    viewProfile?: (args: { fid: number }) => unknown;
+    openUrl?: (url: string) => unknown;
     ready?: () => unknown;
   };
   wallet?: { getEthereumProvider?: () => Promise<EthProvider | null | undefined> };
@@ -279,6 +292,61 @@ export async function addMiniApp(): Promise<boolean> {
   } catch {
     return false;
   }
+}
+
+// ----- Profiles -----
+
+// The public web URL for a Farcaster profile: by username when there
+// is one (https://farcaster.xyz/<username>), otherwise Farcaster's
+// by-fid profile route. Null only when there's neither — then there
+// is no profile to open and callers render the name as plain text.
+export function profileUrlFor(
+  username: string | null | undefined,
+  fid: number | null | undefined,
+): string | null {
+  if (username) return `https://farcaster.xyz/${username}`;
+  if (fid !== null && fid !== undefined) return `https://farcaster.xyz/~/profiles/${fid}`;
+  return null;
+}
+
+// Races an SDK call against a timeout: a host that never answers (the
+// page is framed by something that isn't a Farcaster client) must not
+// hang the tap forever — after the timeout the caller falls through
+// to the next way of opening the profile.
+async function sdkCallWithin(promise: unknown, ms: number): Promise<boolean> {
+  try {
+    await Promise.race([
+      Promise.resolve(promise as Promise<unknown>),
+      new Promise((_, reject) => setTimeout(() => reject(new Error("sdk timeout")), ms)),
+    ]);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+// Opens a member's Farcaster profile. Inside a Farcaster client this
+// uses the SDK's native viewProfile (by fid) when available, falling
+// back to opening the profile URL through the SDK's openUrl. Outside
+// a client (or if the SDK never answers) it opens the profile URL in
+// a new tab. Resolves false only when there is no profile to open.
+export async function openFarcasterProfile(args: {
+  fid: number | null;
+  username: string | null;
+}): Promise<boolean> {
+  const url = profileUrlFor(args.username, args.fid);
+  const sdk = await sdkWith("actions");
+  if (sdk?.actions?.viewProfile && args.fid !== null) {
+    if (await sdkCallWithin(sdk.actions.viewProfile({ fid: args.fid }), 2000)) return true;
+  }
+  if (sdk?.actions?.openUrl && url) {
+    if (await sdkCallWithin(sdk.actions.openUrl(url), 2000)) return true;
+  }
+  if (url) {
+    window.open(url, "_blank", "noopener,noreferrer");
+    return true;
+  }
+  return false;
 }
 
 // The wallet provider for on-chain tips: the Farcaster wallet inside a
