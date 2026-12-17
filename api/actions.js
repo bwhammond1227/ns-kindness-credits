@@ -10,7 +10,7 @@ import fs from "node:fs";
 //
 //   POST /api/actions { action: "getBoard" | "searchUsers" |
 //                       "getRecipientWallets" | "giveCredit" |
-//                       "recordTip", args: {...} }
+//                       "recordTip" | "backfillVerifiedTips", args: {...} }
 //
 // The board is shared: every credit lives in one server-side store, so
 // the feed, standings, scores, and "most thanked this week" are computed
@@ -941,6 +941,101 @@ async function recordTip(args) {
   return { creditId: row.id, duplicate: false };
 }
 
+// ---------- verified tip backfill ----------
+// Two tips the owner sent on Base on Dec 14, 2026 that confirmed
+// on-chain but were never recorded: the recordTip call after the
+// wallet confirmation never landed, and the app's pending-record
+// recovery state at the time lived only in component state, so
+// closing the app lost it. The transfers are verified on-chain
+// (hashes below, supplied by the owner with the bug report), so the
+// rows are backfilled here — once. Keyed by transaction hash under
+// the same one-tip-per-hash rule as recordTip, so re-running is a
+// no-op. Rows are built exactly like recordTip rows (profiles
+// resolved server-side from the fids, category "tip", score effect
+// from the board computation: +50 received / +20 given), with
+// createdAt set to each transfer's real on-chain time.
+const VERIFIED_TIP_BACKFILL = [
+  {
+    giverFid: 3354673,
+    giverUsernameFallback: "bhammond",
+    recipientFid: 1087870,
+    recipientUsernameFallback: "warfield",
+    token: "USDC",
+    amount: "1",
+    toAddress: "0x9a2A98E4b97eF6fD464cC3ab793D202B19388311",
+    txHash: "0x828e54ac362f09eae0042a8c321c3af0600359d2d7111fe2c01c59ebb02ff697",
+    createdAt: "2026-12-14T11:51:00.000Z"
+  },
+  {
+    giverFid: 3354673,
+    giverUsernameFallback: "bhammond",
+    recipientFid: 1104294,
+    recipientUsernameFallback: "itsfranco",
+    token: "USDC",
+    amount: "1",
+    toAddress: "0xB5C4fcB47E4243923a5B87548757F5DaF1e7211C",
+    txHash: "0x479335b2f717ea6c10d2c0d174bed2a7e38315e9264ff12eaa88a229d09ae610",
+    createdAt: "2026-12-14T12:12:00.000Z"
+  }
+];
+
+async function backfillVerifiedTips() {
+  const doc = await loadDoc();
+  const presentHashes = new Set(
+    doc.credits
+      .map((row) => (row.txHash ? String(row.txHash).toLowerCase() : null))
+      .filter((h) => typeof h === "string")
+  );
+  const first = VERIFIED_TIP_BACKFILL[0];
+  const giverProfile = await resolveProfile(first.giverFid);
+  const giver = {
+    fid: first.giverFid,
+    username: giverProfile && giverProfile.username ? giverProfile.username : first.giverUsernameFallback,
+    displayName: giverProfile ? giverProfile.displayName : null,
+    pfpUrl: giverProfile ? giverProfile.pfpUrl : null
+  };
+  let inserted = 0;
+  let alreadyPresent = 0;
+  const creditIds = [];
+  for (const entry of VERIFIED_TIP_BACKFILL) {
+    if (presentHashes.has(entry.txHash.toLowerCase())) {
+      alreadyPresent += 1;
+      continue;
+    }
+    const recipientProfile = await resolveProfile(entry.recipientFid);
+    const row = {
+      id: ++doc.seq,
+      kind: "tip",
+      giverFid: giver.fid,
+      giverUsername: giver.username,
+      giverDisplayName: giver.displayName,
+      giverPfpUrl: giver.pfpUrl,
+      giverVerified: true,
+      recipientFid: entry.recipientFid,
+      recipientUsername:
+        recipientProfile && recipientProfile.username
+          ? recipientProfile.username
+          : entry.recipientUsernameFallback,
+      recipientDisplayName: recipientProfile ? recipientProfile.displayName : null,
+      recipientPfpUrl: recipientProfile ? recipientProfile.pfpUrl : null,
+      category: "tip",
+      note: "",
+      txHash: entry.txHash.toLowerCase(),
+      tipToken: entry.token,
+      tipAmount: entry.amount,
+      tipAddress: entry.toAddress,
+      idempotencyKey: null,
+      createdAt: Date.parse(entry.createdAt)
+    };
+    doc.credits.push(row);
+    inserted += 1;
+    creditIds.push(row.id);
+    presentHashes.add(entry.txHash.toLowerCase());
+  }
+  if (inserted > 0) await saveDoc(doc);
+  return { inserted, alreadyPresent, creditIds };
+}
+
 // ---------- handler ----------
 export default async (req, res) => {
   try {
@@ -971,6 +1066,9 @@ export default async (req, res) => {
     }
     if (action === "recordTip") {
       return res.status(200).json(await recordTip(args));
+    }
+    if (action === "backfillVerifiedTips") {
+      return res.status(200).json(await backfillVerifiedTips());
     }
     return res.status(400).json({ error: "Unknown action." });
   } catch (e) {
