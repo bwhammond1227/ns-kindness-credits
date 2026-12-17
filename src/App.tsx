@@ -309,6 +309,46 @@ async function watchReceipt(
   return "timeout";
 }
 
+// ---------- pending (confirmed-but-unrecorded) tip persistence ----------
+
+type PendingTip = {
+  txHash: string;
+  token: "ETH" | "USDC";
+  amount: string;
+  toAddress: string;
+  recipientFid: number;
+  recipientName: string;
+};
+
+const PENDING_TIP_STORAGE_KEY = "kc-pending-tip-record";
+
+// Reads a persisted pending tip, validating every field before it is
+// trusted — a corrupt or hand-edited entry is dropped, never used.
+function loadStoredPendingTip(): PendingTip | null {
+  try {
+    const raw = localStorage.getItem(PENDING_TIP_STORAGE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<PendingTip> | null;
+    if (!parsed || typeof parsed !== "object") return null;
+    if (typeof parsed.txHash !== "string" || !/^0x[0-9a-fA-F]{64}$/.test(parsed.txHash)) return null;
+    if (parsed.token !== "ETH" && parsed.token !== "USDC") return null;
+    if (typeof parsed.amount !== "string" || !/^\d+(\.\d+)?$/.test(parsed.amount)) return null;
+    if (typeof parsed.toAddress !== "string" || !/^0x[0-9a-fA-F]{40}$/.test(parsed.toAddress)) return null;
+    if (typeof parsed.recipientFid !== "number" || !Number.isInteger(parsed.recipientFid) || parsed.recipientFid <= 0) return null;
+    if (typeof parsed.recipientName !== "string" || !parsed.recipientName) return null;
+    return {
+      txHash: parsed.txHash,
+      token: parsed.token,
+      amount: parsed.amount,
+      toAddress: parsed.toAddress,
+      recipientFid: parsed.recipientFid,
+      recipientName: parsed.recipientName,
+    };
+  } catch {
+    return null;
+  }
+}
+
 // ---------- main app ----------
 
 export function App() {
@@ -563,15 +603,32 @@ export function App() {
   const [tipAddress, setTipAddress] = useState("");
   const [tipStatus, setTipStatus] = useState<{ msg: ReactNode; isErr: boolean } | null>(null);
   const [tipSending, setTipSending] = useState(false);
-  const [pendingRecord, setPendingRecord] = useState<{
-    txHash: string;
-    token: "ETH" | "USDC";
-    amount: string;
-    toAddress: string;
-    recipientFid: number;
-    recipientName: string;
-  } | null>(null);
+  // A tip that confirmed on-chain but hasn't been recorded as a
+  // credit yet. This used to live only in component state, so
+  // closing or reloading the app after the wallet confirmed lost the
+  // unrecorded tip forever (two real tips were lost exactly this way
+  // on Dec 14, 2026). It is now persisted in localStorage: reopening
+  // the app restores it and offers "Record the tip credit" until it
+  // is recorded or explicitly discarded. The server's unique tx-hash
+  // guard still makes recording the same transaction twice a no-op.
+  const [pendingRecord, setPendingRecord] = useState<PendingTip | null>(() =>
+    loadStoredPendingTip(),
+  );
   const [recording, setRecording] = useState(false);
+
+  // Keep the stored copy in lock-step with the state: set on
+  // confirmation, cleared on successful record or discard.
+  useEffect(() => {
+    try {
+      if (pendingRecord) {
+        localStorage.setItem(PENDING_TIP_STORAGE_KEY, JSON.stringify(pendingRecord));
+      } else {
+        localStorage.removeItem(PENDING_TIP_STORAGE_KEY);
+      }
+    } catch {
+      // private mode etc. — the in-session state still works
+    }
+  }, [pendingRecord]);
 
   // ----- recipient's verified Farcaster wallets (tip address auto-fill) -----
   // The server resolves the picked person's verified Ethereum addresses
@@ -708,6 +765,45 @@ export function App() {
     } finally {
       setRecording(false);
     }
+  }
+
+  // A pending tip restored from localStorage (the app was closed or
+  // reloaded after the wallet confirmed): open the tip section and
+  // say so once, so the "Record the tip credit" action is right
+  // there. Runs once per mount; a pending tip created this session
+  // already shows its own status messages.
+  const pendingRestoredRef = useRef(false);
+  useEffect(() => {
+    if (pendingRestoredRef.current) return;
+    pendingRestoredRef.current = true;
+    if (pendingRecord) {
+      setTipOpen(true);
+      sayTip(
+        <>
+          Welcome back — a tip of {pendingRecord.amount} {pendingRecord.token} to{" "}
+          {pendingRecord.recipientName} confirmed on Base but was never recorded as a credit.
+          Tap “Record the tip credit” below to count it, or discard it if you don't want it on
+          the board.{" "}
+          <a
+            href={`https://basescan.org/tx/${pendingRecord.txHash}`}
+            target="_blank"
+            rel="noopener noreferrer"
+            className="underline font-bold"
+          >
+            View on Basescan
+          </a>
+        </>,
+      );
+    }
+    // Only the mount-time restore matters here.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  function discardPendingTip() {
+    setPendingRecord(null);
+    sayTip(
+      "Discarded — that tip won't be recorded as a credit. The on-chain transfer itself already happened and can't be undone from here.",
+    );
   }
 
   async function sendTip() {
@@ -1132,6 +1228,14 @@ export function App() {
               <span className="font-bold text-xs" style={{ color: "var(--dim)" }}>
                 Base · ETH or USDC
               </span>
+              {pendingRecord ? (
+                <span
+                  className="ml-auto text-[11px] font-extrabold uppercase tracking-wide px-2 py-0.5 rounded-full"
+                  style={{ background: "var(--gold-coin)", color: "#3D2A00" }}
+                >
+                  Unrecorded tip waiting
+                </span>
+              ) : null}
             </button>
             {tipOpen ? (
               <div className="px-3 py-3" style={{ background: "var(--surface)" }}>
@@ -1341,15 +1445,26 @@ export function App() {
                   {tipSending ? "Working with your wallet…" : `Send tip${tipAmount ? ` — ${tipAmount} ${tipToken}` : ""}`}
                 </button>
                 {pendingRecord ? (
-                  <button
-                    type="button"
-                    onClick={() => void recordPendingTip(pendingRecord)}
-                    disabled={recording}
-                    className="w-full rounded-xl py-2.5 font-extrabold text-sm mt-2 disabled:opacity-60"
-                    style={{ background: "var(--surface-alt)", color: "var(--accent)" }}
-                  >
-                    {recording ? "Recording…" : "Record the tip credit"}
-                  </button>
+                  <>
+                    <button
+                      type="button"
+                      onClick={() => void recordPendingTip(pendingRecord)}
+                      disabled={recording}
+                      className="w-full rounded-xl py-2.5 font-extrabold text-sm mt-2 disabled:opacity-60"
+                      style={{ background: "var(--surface-alt)", color: "var(--accent)" }}
+                    >
+                      {recording ? "Recording…" : "Record the tip credit"}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={discardPendingTip}
+                      disabled={recording}
+                      className="w-full rounded-xl py-2 font-bold text-sm mt-1.5 disabled:opacity-60"
+                      style={{ color: "var(--dim)" }}
+                    >
+                      Discard this tip record
+                    </button>
+                  </>
                 ) : null}
                 {tipStatus ? (
                   <div

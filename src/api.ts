@@ -4,7 +4,7 @@
 // actions by @hatch/space-sdk. The Vercel port keeps the exact same call
 // surface — api.getBoard({}), api.searchUsers({ query }),
 // api.getRecipientWallets({ fid }), api.giveCredit({...}),
-// api.recordTip({...}) — implemented as a POST to /api/actions with
+// api.recordTip({...}), api.backfillVerifiedTips({}) — implemented as a POST to /api/actions with
 // { action, args }. Response shapes are identical to the artifact's
 // server actions (see server/src/actions.ts, the canonical TypeScript
 // source this port mirrors).
@@ -82,6 +82,12 @@ export interface WriteResult {
   duplicate: boolean;
 }
 
+export interface BackfillResult {
+  inserted: number;
+  alreadyPresent: number;
+  creditIds: number[];
+}
+
 export interface RecipientWallets {
   fid: number;
   username: string | null;
@@ -131,4 +137,9 @@ export const api = {
     amount: string;
     toAddress: string;
   }) => call<WriteResult>("recordTip", args),
+  // One-off verified backfill of the two Dec 14, 2026 tips whose
+  // recordTip never landed; the tip data is fixed server-side and
+  // the call is idempotent (keyed by tx hash).
+  backfillVerifiedTips: (_args: Record<string, never>) =>
+    call<BackfillResult>("backfillVerifiedTips", {}),
 };
