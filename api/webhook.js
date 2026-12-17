@@ -16,19 +16,26 @@
 //   notifications_disabled            → delete the stored token
 //   miniapp_removed / frame_removed   → delete the stored token
 //
-// A plain decoded shape ({ fid, event, notificationDetails }) is also
-// accepted so the handler can be exercised without an envelope.
-// Valid event posts always answer 200 — a non-200 makes the client
-// retry the event. Malformed posts (no fid, no event) answer 400.
+// Only the signed envelope shape is accepted — there is no plain
+// decoded form. Valid event posts always answer 200 — a non-200 makes
+// the client retry the event. Malformed posts (no fid, no event)
+// answer 400.
 //
-// Note: the envelope is decoded but its signature is not verified
-// against the Farcaster key registry — that check needs a hub/Neynar
-// lookup this deployment has no key for. The worst a forged event can
-// do is add/replace/remove a notification token; credits and identity
-// are unaffected (writes still require a server-verified Quick Auth
-// token in api/actions.js).
+// Trust boundary: the envelope is decoded but its JFS signature is
+// not verified against the Farcaster key registry — that check needs
+// a hub/Neynar lookup this deployment has no key for. Instead, a
+// notification URL is stored (and later sent to) only when it is an
+// https URL on Farcaster's own notification endpoint host,
+// api.farcaster.xyz (the host in the mini app specification's
+// notificationDetails example; see isNotificationUrl in
+// api/actions.js). A forged event therefore cannot redirect a
+// member's notifications — or their token — to an attacker-controlled
+// host; the worst it can do is register the genuine endpoint (with a
+// token that endpoint itself rejects) or delete a token. Credits and
+// identity are unaffected either way (writes require a server-verified
+// Quick Auth token in api/actions.js).
 
-import { loadDoc, saveDoc, applyNotificationEvent } from "./actions.js";
+import { loadDoc, saveDoc, applyNotificationEvent, isNotificationUrl } from "./actions.js";
 
 function b64urlJson(part) {
   try {
@@ -38,29 +45,22 @@ function b64urlJson(part) {
   }
 }
 
-// Pulls { fid, event, details } out of either body shape. Returns null
-// when neither shape yields a usable fid + event.
+// Pulls { fid, event, details } out of the signed envelope body.
+// Returns null when the envelope yields no usable fid + event.
 function decodeEvent(body) {
   if (!body || typeof body !== "object") return null;
+  if (typeof body.header !== "string" || typeof body.payload !== "string") return null;
+  const header = b64urlJson(body.header);
+  const payload = b64urlJson(body.payload);
   let fid = null;
   let event = null;
   let details = null;
-
-  if (typeof body.header === "string" && typeof body.payload === "string") {
-    const header = b64urlJson(body.header);
-    const payload = b64urlJson(body.payload);
-    if (header && Number.isInteger(Number(header.fid)) && Number(header.fid) > 0) {
-      fid = Number(header.fid);
-    }
-    if (payload && typeof payload.event === "string") event = payload.event;
-    const raw = payload ? payload.notificationDetails : null;
-    if (raw && typeof raw === "object") details = raw;
+  if (header && Number.isInteger(Number(header.fid)) && Number(header.fid) > 0) {
+    fid = Number(header.fid);
   }
-  if (fid === null && Number.isInteger(body.fid) && body.fid > 0) fid = body.fid;
-  if (event === null && typeof body.event === "string") event = body.event;
-  if (details === null && body.notificationDetails && typeof body.notificationDetails === "object") {
-    details = body.notificationDetails;
-  }
+  if (payload && typeof payload.event === "string") event = payload.event;
+  const raw = payload ? payload.notificationDetails : null;
+  if (raw && typeof raw === "object") details = raw;
   if (fid === null || !event) return null;
 
   let cleanDetails;
@@ -71,8 +71,7 @@ function decodeEvent(body) {
     details.token.length <= 4096 &&
     typeof details.url === "string" &&
     details.url.length <= 1024 &&
-    (details.url.startsWith("https://") ||
-      /^http:\/\/(127\.0\.0\.1|localhost)(:|\/|$)/.test(details.url))
+    isNotificationUrl(details.url)
   ) {
     cleanDetails = { token: details.token, url: details.url };
   }

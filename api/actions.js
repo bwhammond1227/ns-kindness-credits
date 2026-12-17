@@ -71,6 +71,20 @@ import fs from "node:fs";
 // the notification endpoint reports as invalid is deleted, a
 // rate-limited one is kept).
 //
+// Webhook trust boundary: events are accepted ONLY as the signed
+// JSON Farcaster Signature envelope (no plain decoded shape), and a
+// notification URL is stored — and later sent to — only when it is an
+// https URL on Farcaster's own notification endpoint host
+// (api.farcaster.xyz, the host in the mini app specification's
+// notificationDetails example). The envelope's JFS signature is not
+// verified (that needs a hub / key-registry lookup this deployment
+// has no key for), so the host pin is what stops a forged event from
+// redirecting a member's notifications — giver name, category, note,
+// and the member's token — to an attacker-controlled host: a forged
+// event can at worst register the genuine endpoint (with a token
+// that endpoint itself rejects) or delete a token. Credits and
+// identity never depend on the webhook at all.
+//
 // Storage: one JSON doc at key `kindness-credits:v2`.
 //   1. Upstash Redis REST when KV_REST_API_URL / KV_REST_API_TOKEN
 //      (or the UPSTASH_REDIS_REST_* names) are set — the store pattern
@@ -465,10 +479,37 @@ function personFrom(map, key, seed) {
     given: 0,
     receivedThisWeek: 0,
     givenThisWeek: 0,
-    score: 1000
+    score: 1000,
+    tippedEth: "0",
+    tippedUsdc: "0"
   });
   map.set(key, person);
   return person;
+}
+
+// ---------- tip totals (exact decimal arithmetic) ----------
+// Tip amounts are stored as decimal strings ("5", "0.005"). Totals are
+// accumulated as BigInt units at 10^-18 scale — finer than either
+// asset's on-chain precision (ETH 18, USDC 6) — and formatted back to
+// a plain decimal string with trailing zeros trimmed, so sums never
+// pick up floating-point dust. A malformed stored amount contributes
+// nothing (recordTip's validation only accepts ^\d+(\.\d+)?$).
+const TIP_SCALE = 10n ** 18n;
+
+function addTipAmount(totalUnits, amount) {
+  const match = /^(\d+)(?:\.(\d+))?$/.exec(String(amount).trim());
+  if (!match) return totalUnits;
+  const whole = BigInt(match[1] || "0");
+  const fracDigits = (match[2] || "").slice(0, 18).padEnd(18, "0");
+  return totalUnits + whole * TIP_SCALE + BigInt(fracDigits);
+}
+
+function formatTipUnits(units) {
+  const whole = units / TIP_SCALE;
+  const frac = units % TIP_SCALE;
+  if (frac === 0n) return whole.toString();
+  const fracStr = frac.toString().padStart(18, "0").replace(/0+$/, "");
+  return whole.toString() + "." + fracStr;
 }
 
 function buildBoard(doc) {
@@ -477,6 +518,11 @@ function buildBoard(doc) {
   const weekStart = now - WEEK_MS;
 
   const people = new Map();
+  // Tip totals in BigInt units, per giver and for the whole board.
+  const tippedUnits = new Map();
+  let communityEth = 0n;
+  let communityUsdc = 0n;
+  let tipCount = 0;
   for (const row of rows) {
     const thisWeek = row.createdAt >= weekStart;
     const gKey = giverKey(row);
@@ -490,6 +536,18 @@ function buildBoard(doc) {
     });
     giver.given += 1;
     if (thisWeek) giver.givenThisWeek += 1;
+    if (row.kind === "tip" && row.tipAmount && row.tipToken) {
+      tipCount += 1;
+      const mine = tippedUnits.get(gKey) || { eth: 0n, usdc: 0n };
+      if (row.tipToken === "ETH") {
+        mine.eth = addTipAmount(mine.eth, row.tipAmount);
+        communityEth = addTipAmount(communityEth, row.tipAmount);
+      } else if (row.tipToken === "USDC") {
+        mine.usdc = addTipAmount(mine.usdc, row.tipAmount);
+        communityUsdc = addTipAmount(communityUsdc, row.tipAmount);
+      }
+      tippedUnits.set(gKey, mine);
+    }
     const rKey = "fid:" + row.recipientFid;
     const recipient = personFrom(people, rKey, {
       key: rKey,
@@ -504,6 +562,11 @@ function buildBoard(doc) {
   }
   for (const person of people.values()) {
     person.score = 1000 + person.received * 50 + person.given * 20;
+    const tipped = tippedUnits.get(person.key);
+    if (tipped) {
+      person.tippedEth = formatTipUnits(tipped.eth);
+      person.tippedUsdc = formatTipUnits(tipped.usdc);
+    }
   }
   const standings = Array.from(people.values()).sort(
     (a, b) => b.score - a.score || b.received - a.received || b.given - a.given
@@ -544,7 +607,12 @@ function buildBoard(doc) {
     })),
     standings: standings.slice(0, 25),
     mostThankedThisWeek,
-    totalCredits: rows.length
+    totalCredits: rows.length,
+    kindnessPaid: {
+      tipCount,
+      ethTotal: formatTipUnits(communityEth),
+      usdcTotal: formatTipUnits(communityUsdc)
+    }
   };
 }
 
@@ -563,6 +631,23 @@ function assertNotSelf(caller, recipient) {
 // the canonical description — the logic here matches it 1:1.
 const APP_HOME_URL = "https://ns-kindness-credits.vercel.app/";
 const NOTIFICATION_TITLE = "You got a kindness credit";
+
+// The only host a notification URL may point at: Farcaster's own
+// notification endpoint (the mini app specification's
+// notificationDetails example is https://api.farcaster.xyz/v1/frame-
+// notifications). Enforced when a token is stored AND again before
+// every send, so no stored row — however it got there — can make the
+// server POST a member's notification to any other host.
+const NOTIFICATION_URL_HOST = "api.farcaster.xyz";
+
+export function isNotificationUrl(raw) {
+  try {
+    const url = new URL(String(raw));
+    return url.protocol === "https:" && url.hostname === NOTIFICATION_URL_HOST;
+  } catch (e) {
+    return false;
+  }
+}
 const CATEGORY_LABELS = {
   helped: "Helped out",
   ontime: "On time",
@@ -595,7 +680,11 @@ function notificationBody(giver, category, note) {
 export function applyNotificationEvent(doc, fid, event, details) {
   normalizeDoc(doc);
   if (event === "miniapp_added" || event === "frame_added" || event === "notifications_enabled") {
+    // The URL pin is the trust boundary (see NOTIFICATION_URL_HOST):
+    // details pointing anywhere but Farcaster's own notification
+    // endpoint are dropped, token and all.
     if (!details || !details.token || !details.url) return false;
+    if (!isNotificationUrl(details.url)) return false;
     doc.notificationTokens[String(fid)] = {
       token: details.token,
       url: details.url,
@@ -627,6 +716,13 @@ export async function sendCreditNotification(doc, args) {
     normalizeDoc(doc);
     const stored = doc.notificationTokens[String(args.recipientFid)];
     if (!stored) return;
+    if (!isNotificationUrl(stored.url)) {
+      // Defence in depth: a stored row whose URL is not Farcaster's
+      // notification endpoint is never sent to — drop it instead.
+      delete doc.notificationTokens[String(args.recipientFid)];
+      await saveDoc(doc);
+      return;
+    }
     const ctrl = new AbortController();
     const timer = setTimeout(() => ctrl.abort(), 4000);
     try {
