@@ -287,6 +287,76 @@ async function ensureBase(provider: EthProvider): Promise<void> {
   }
 }
 
+// Formats a raw on-chain integer amount as a plain decimal string,
+// trimming trailing fractional zeros (and capping the displayed
+// fraction so a dust balance doesn't print 18 digits).
+function formatUnits(value: bigint, decimals: number, maxFrac = 6): string {
+  const negative = value < 0n;
+  const digits = (negative ? -value : value).toString().padStart(decimals + 1, "0");
+  const whole = digits.slice(0, digits.length - decimals);
+  let frac = digits.slice(digits.length - decimals).replace(/0+$/, "");
+  if (frac.length > maxFrac) frac = frac.slice(0, maxFrac).replace(/0+$/, "");
+  return `${negative ? "-" : ""}${whole}${frac ? `.${frac}` : ""}`;
+}
+
+type WalletBalances = { ethRaw: bigint; usdcRaw: bigint; eth: string; usdc: string };
+
+// Reads the connected wallet's Base balances up front — ETH via
+// eth_getBalance and USDC via balanceOf on the Base USDC contract —
+// so an empty wallet is obvious before a send is ever attempted,
+// instead of the send request hanging in the wallet with no signal.
+async function fetchWalletBalances(
+  provider: EthProvider,
+  account: string,
+): Promise<WalletBalances> {
+  const ethHex = (await provider.request({
+    method: "eth_getBalance",
+    params: [account, "latest"],
+  })) as string;
+  const usdcHex = (await provider.request({
+    method: "eth_call",
+    params: [
+      {
+        to: USDC_BASE,
+        data: `0x70a08231${pad64(account.toLowerCase().replace(/^0x/, ""))}`,
+      },
+      "latest",
+    ],
+  })) as string;
+  const ethRaw = BigInt(ethHex);
+  const usdcRaw = BigInt(usdcHex);
+  return { ethRaw, usdcRaw, eth: formatUnits(ethRaw, 18), usdc: formatUnits(usdcRaw, 6, 2) };
+}
+
+// The wallet's own error message, when it provides one (insufficient
+// funds, user rejection, …) — surfaced in the status line instead of
+// a generic guess. Long internal payloads are capped for display.
+function walletErrorMessage(e: unknown): string | null {
+  let msg: string | null = null;
+  if (typeof e === "string" && e.trim()) {
+    msg = e.trim();
+  } else if (e && typeof e === "object") {
+    const err = e as {
+      message?: unknown;
+      data?: { message?: unknown } | string | unknown;
+    };
+    if (typeof err.message === "string" && err.message.trim()) {
+      msg = err.message.trim();
+    } else if (
+      err.data &&
+      typeof err.data === "object" &&
+      typeof (err.data as { message?: unknown }).message === "string" &&
+      ((err.data as { message: string }).message ?? "").trim()
+    ) {
+      msg = (err.data as { message: string }).message.trim();
+    } else if (typeof err.data === "string" && err.data.trim()) {
+      msg = err.data.trim();
+    }
+  }
+  if (!msg) return null;
+  return msg.length > 240 ? `${msg.slice(0, 240)}…` : msg;
+}
+
 // Polls the wallet provider for the transaction receipt. Resolves true
 // only when the receipt exists with a success status — a tip counts
 // toward the score only after this comes back true.
@@ -603,6 +673,19 @@ export function App() {
   const [tipAddress, setTipAddress] = useState("");
   const [tipStatus, setTipStatus] = useState<{ msg: ReactNode; isErr: boolean } | null>(null);
   const [tipSending, setTipSending] = useState(false);
+  // True once the wallet's send request has gone ~30s unanswered: the
+  // status line switches to the "still waiting" message and a Cancel
+  // button appears. Cancelling only resets the visible sending state —
+  // the request stays alive in the background (see sendTip).
+  const [tipSlow, setTipSlow] = useState(false);
+  // The connected wallet's Base balances, read as soon as it connects
+  // and re-read before every send.
+  const [walletBalances, setWalletBalances] = useState<WalletBalances | null>(null);
+  const [balancesLoading, setBalancesLoading] = useState(false);
+  const [balancesError, setBalancesError] = useState(false);
+  const slowTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const sendAttemptRef = useRef(0);
+  const cancelledAttemptsRef = useRef<Set<number>>(new Set());
   // A tip that confirmed on-chain but hasn't been recorded as a
   // credit yet. This used to live only in component state, so
   // closing or reloading the app after the wallet confirmed lost the
@@ -683,6 +766,31 @@ export function App() {
     setTipStatus({ msg, isErr });
   }
 
+  // Reads (or re-reads) the connected wallet's Base balances into
+  // state. Returns the fresh balances, or the last known ones when the
+  // read fails — a failed read never blocks a tip on its own.
+  async function refreshBalances(
+    provider?: EthProvider,
+    account?: string,
+  ): Promise<WalletBalances | null> {
+    const acct = account ?? walletAccount;
+    if (!acct) return null;
+    const p = provider ?? (await getEthereumProvider());
+    if (!p) return null;
+    setBalancesLoading(true);
+    try {
+      const balances = await fetchWalletBalances(p, acct);
+      setWalletBalances(balances);
+      setBalancesError(false);
+      return balances;
+    } catch {
+      setBalancesError(true);
+      return walletBalances;
+    } finally {
+      setBalancesLoading(false);
+    }
+  }
+
   async function connectWallet(): Promise<{ provider: EthProvider; account: string } | null> {
     const provider = await getEthereumProvider();
     if (!provider) {
@@ -700,9 +808,16 @@ export function App() {
         return null;
       }
       setWalletAccount(account);
+      void refreshBalances(provider, account);
       return { provider, account };
-    } catch {
-      sayTip("Wallet connection was declined — nothing was sent.", true);
+    } catch (e) {
+      const walletMsg = walletErrorMessage(e);
+      sayTip(
+        walletMsg
+          ? `Wallet connection didn't go through — ${walletMsg}`
+          : "Wallet connection was declined — nothing was sent.",
+        true,
+      );
       return null;
     }
   }
@@ -799,6 +914,34 @@ export function App() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
+  // Opening the tip section with a wallet already connected reads
+  // its balances, so they're on screen before the first send attempt.
+  useEffect(() => {
+    if (tipOpen && walletAccount && !walletBalances && !balancesLoading) {
+      void refreshBalances();
+    }
+    // refreshBalances/walletBalances are intentionally not deps: this
+    // fires on open/connect transitions only, not on every balance read.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [tipOpen, walletAccount]);
+
+  // Cancel on the slow-wait message: resets the visible sending state
+  // so the form is usable again, but deliberately does NOT abandon the
+  // wallet request — sendTip keeps listening, and if the hash arrives
+  // later it continues the confirm-and-record flow on its own.
+  function cancelTipWait() {
+    cancelledAttemptsRef.current.add(sendAttemptRef.current);
+    if (slowTimerRef.current) {
+      clearTimeout(slowTimerRef.current);
+      slowTimerRef.current = null;
+    }
+    setTipSlow(false);
+    setTipSending(false);
+    sayTip(
+      "Stopped waiting on screen — but your wallet may still complete this tip. If it does, the credit records itself here automatically; check your wallet before trying again so you don't send twice.",
+    );
+  }
+
   function discardPendingTip() {
     setPendingRecord(null);
     sayTip(
@@ -831,31 +974,67 @@ export function App() {
       sayTip("Pick an amount or type a custom one first.", true);
       return;
     }
-    setTipSending(true);
-    sayTip("Opening your wallet — confirm the tip there. Nothing moves until you approve it.");
+    const attemptId = ++sendAttemptRef.current;
     try {
       let provider: EthProvider;
       let account: string;
       if (walletAccount) {
         const p = await getEthereumProvider();
-        if (!p) throw new Error("no provider");
+        if (!p)
+          throw new Error(
+            "No wallet found. Open this app inside Farcaster to tip from your Farcaster wallet, or open it in a browser with a wallet like MetaMask, Coinbase Wallet, or Rabby.",
+          );
         provider = p;
         account = walletAccount;
       } else {
         const connected = await connectWallet();
-        if (!connected) {
-          setTipSending(false);
-          return;
-        }
+        if (!connected) return;
         provider = connected.provider;
         account = connected.account;
       }
       if (addr.toLowerCase() === account.toLowerCase()) {
         sayTip("That's your own wallet address — tipping yourself doesn't count.", true);
-        setTipSending(false);
         return;
       }
       await ensureBase(provider);
+      // Balances up front: re-read them fresh and stop here with a
+      // plain explanation when the tip can't possibly go through —
+      // never enter the wallet-waiting state for an empty wallet.
+      const balances = await refreshBalances(provider, account);
+      if (balances) {
+        if (tipToken === "USDC") {
+          if (balances.usdcRaw < toUnits(tipAmount, 6)) {
+            sayTip(
+              `This wallet holds ${balances.usdc} USDC on Base — the tip can't go through from it. Add USDC on Base, or connect a wallet that holds some.`,
+              true,
+            );
+            return;
+          }
+          if (balances.ethRaw === 0n) {
+            sayTip(
+              "This wallet holds no ETH on Base for gas — the tip can't go through from it. Add a little ETH on Base, or connect a different wallet.",
+              true,
+            );
+            return;
+          }
+        } else {
+          const amountUnits = toUnits(tipAmount, 18);
+          if (balances.ethRaw < amountUnits) {
+            sayTip(
+              `This wallet holds ${balances.eth} ETH on Base — the tip can't go through from it. Add ETH on Base, or connect a wallet that holds some.`,
+              true,
+            );
+            return;
+          }
+          if (balances.ethRaw === amountUnits) {
+            sayTip(
+              "This wallet holds exactly the tip amount in ETH on Base, with nothing left over for gas — the tip can't go through from it. Add a little more ETH on Base, or tip a slightly smaller amount.",
+              true,
+            );
+            return;
+          }
+        }
+      }
       let tx: Record<string, unknown>;
       if (tipToken === "ETH") {
         tx = { from: account, to: addr, value: `0x${toUnits(tipAmount, 18).toString(16)}` };
@@ -866,10 +1045,38 @@ export function App() {
           pad64(toUnits(tipAmount, 6).toString(16));
         tx = { from: account, to: USDC_BASE, data };
       }
+      setTipSending(true);
+      setTipSlow(false);
+      sayTip("Opening your wallet — confirm the tip there. Nothing moves until you approve it.");
+      // No more infinite wait: if the wallet hasn't answered in ~30s,
+      // the status line says so and offers a Cancel — while this
+      // request keeps listening in the background either way.
+      slowTimerRef.current = setTimeout(() => {
+        if (sendAttemptRef.current !== attemptId) return;
+        if (cancelledAttemptsRef.current.has(attemptId)) return;
+        setTipSlow(true);
+        sayTip(
+          "Still waiting — your wallet hasn't answered. Check it for a pending confirmation (it can be hiding behind this window). You can keep waiting or cancel.",
+        );
+      }, 30000);
       const hash = (await provider.request({
         method: "eth_sendTransaction",
         params: [tx],
       })) as string;
+      if (slowTimerRef.current) {
+        clearTimeout(slowTimerRef.current);
+        slowTimerRef.current = null;
+      }
+      const wasCancelled = cancelledAttemptsRef.current.has(attemptId);
+      cancelledAttemptsRef.current.delete(attemptId);
+      setTipSlow(false);
+      // The wallet answered (possibly after the giver cancelled the
+      // on-screen wait): pick the sending state back up and continue
+      // the normal confirm-and-record flow.
+      setTipSending(true);
+      if (wasCancelled) {
+        sayTip("Your wallet answered after all — confirming the tip on Base now.");
+      }
       sayTip(
         <>
           Tip submitted — waiting for Base to confirm before it counts.{" "}
@@ -922,9 +1129,21 @@ export function App() {
       setPendingRecord(pending);
       setTipSending(false);
       await recordPendingTip(pending);
-    } catch {
-      sayTip("The tip didn't go through — your wallet declined it or the network hiccuped. Nothing was recorded.", true);
+      void refreshBalances();
+    } catch (e) {
+      if (slowTimerRef.current) {
+        clearTimeout(slowTimerRef.current);
+        slowTimerRef.current = null;
+      }
+      setTipSlow(false);
       setTipSending(false);
+      const walletMsg = walletErrorMessage(e);
+      sayTip(
+        walletMsg
+          ? `The tip didn't go through — ${walletMsg}`
+          : "The tip didn't go through — your wallet declined it or the network hiccuped. Nothing was recorded.",
+        true,
+      );
     }
   }
 
@@ -939,6 +1158,14 @@ export function App() {
   const kindnessPaidTotals = kindnessPaid
     ? formatTipTotals(kindnessPaid.usdcTotal, kindnessPaid.ethTotal)
     : "";
+  const kindnessPot = board.data?.kindnessPot ?? null;
+  const potLeaders = kindnessPot?.leaders ?? [];
+  // Before WEEKLY_KINDNESS_POT_START_MS (Monday, Dec 21, 2026,
+  // 00:00 Asia/Almaty, server-side) the pot has not started: the
+  // card shows the amount and split plus "Starts Monday, Dec 21",
+  // with no leaders and no prizes yet.
+  const potNotStarted = kindnessPot !== null && !kindnessPot.hasStarted;
+  const potStartLabel = kindnessPot?.startLabel ?? "Monday, Dec 21";
   const nextTierLabel = myTier.next ? tierLabelAt(myTier.next) : null;
 
   return (
@@ -1250,6 +1477,7 @@ export function App() {
                     type="button"
                     onClick={() => {
                       if (!walletAccount) void connectWallet();
+                      else void refreshBalances();
                     }}
                     className="rounded-xl px-3.5 py-2 font-extrabold text-sm"
                     style={{
@@ -1265,6 +1493,24 @@ export function App() {
                     </span>
                   ) : null}
                 </div>
+                {walletAccount ? (
+                  <p className="m-0 -mt-1.5 mb-3 text-sm" style={{ color: "var(--dim)" }}>
+                    {walletBalances ? (
+                      <>
+                        On Base: <b style={{ color: "var(--text)" }}>{walletBalances.eth} ETH</b>
+                        {" · "}
+                        <b style={{ color: "var(--text)" }}>{walletBalances.usdc} USDC</b>
+                        {balancesLoading ? " · refreshing…" : ""}
+                      </>
+                    ) : balancesLoading ? (
+                      "Reading this wallet's balances on Base…"
+                    ) : balancesError ? (
+                      "Couldn't read this wallet's balances on Base — tap “Wallet connected” to try again."
+                    ) : (
+                      "Balances on Base will show here once they're read."
+                    )}
+                  </p>
+                ) : null}
                 <label htmlFor="tipAddr" className="block text-sm font-bold mb-1.5">
                   Their wallet address (Base)
                 </label>
@@ -1444,6 +1690,16 @@ export function App() {
                 >
                   {tipSending ? "Working with your wallet…" : `Send tip${tipAmount ? ` — ${tipAmount} ${tipToken}` : ""}`}
                 </button>
+                {tipSending && tipSlow ? (
+                  <button
+                    type="button"
+                    onClick={cancelTipWait}
+                    className="w-full rounded-xl py-2.5 font-extrabold text-sm mt-2"
+                    style={{ background: "var(--surface-alt)", color: "var(--accent)" }}
+                  >
+                    Cancel waiting
+                  </button>
+                ) : null}
                 {pendingRecord ? (
                   <>
                     <button
@@ -1611,6 +1867,169 @@ export function App() {
             )}
           </div>
         ) : null}
+
+        {/* Weekly Kindness Pot — directly under the score card /
+            Kindness paid line, above the standings. Display only:
+            the app never custodies money; the owner pays winners
+            manually with the tip feature. Ranking is by credits
+            received in the current calendar week (Monday 00:00 –
+            Sunday 23:59, Asia/Almaty), ties by earliest received.
+            Before the official start (Monday, Dec 21, 2026, 00:00
+            Asia/Almaty) the card shows only the amount, the split,
+            and "Starts Monday, Dec 21" — no leaders, no prizes. */}
+        <section
+          className="rounded-2xl p-3.5 mb-3"
+          style={{
+            background: "var(--surface)",
+            border: "1px solid var(--gold-coin)",
+          }}
+          aria-label="Weekly Kindness Pot"
+        >
+          <div className="flex items-center gap-2 flex-wrap">
+            <h2 className="text-[15px] font-extrabold m-0 flex items-center gap-2 flex-1">
+              <Gift size={16} strokeWidth={2.4} style={{ color: "var(--gold)" }} />
+              Weekly Kindness Pot
+            </h2>
+            <span
+              className="text-sm font-extrabold px-2.5 py-1 rounded-full"
+              style={{ background: "var(--gold-soft)", color: "var(--gold)" }}
+            >
+              {potNotStarted
+                ? kindnessPot
+                  ? `${kindnessPot.totalUsdc} USDC`
+                  : "10 USDC"
+                : kindnessPot
+                  ? `${kindnessPot.totalUsdc} USDC this week`
+                  : "10 USDC this week"}
+            </span>
+          </div>
+          {potNotStarted ? (
+            <>
+              <p className="m-0 mt-1.5 text-sm" style={{ color: "var(--dim)" }}>
+                Split 50/30/20
+              </p>
+              <p className="m-0 mt-1 text-sm font-bold">
+                Starts {potStartLabel}
+              </p>
+            </>
+          ) : (
+            <>
+              <p className="m-0 mt-1.5 text-sm" style={{ color: "var(--dim)" }}>
+                Split 50/30/20 — 1st wins{" "}
+                <b style={{ color: "var(--text)" }}>
+                  {kindnessPot?.prizesUsdc[0] ?? 5} USDC
+                </b>
+                {" · "}2nd{" "}
+                <b style={{ color: "var(--text)" }}>
+                  {kindnessPot?.prizesUsdc[1] ?? 3} USDC
+                </b>
+                {" · "}3rd{" "}
+                <b style={{ color: "var(--text)" }}>
+                  {kindnessPot?.prizesUsdc[2] ?? 2} USDC
+                </b>
+              </p>
+              <p className="m-0 mt-1 text-sm font-bold">
+                Winners picked Sunday night
+                {kindnessPot?.weekLabel ? (
+                  <span style={{ color: "var(--dim)" }}> · {kindnessPot.weekLabel}</span>
+                ) : null}
+              </p>
+            </>
+          )}
+          <p className="m-0 mt-0.5 text-sm" style={{ color: "var(--dim)" }}>
+            Funded by @bhammond · paid out in tips
+          </p>
+
+          {board.isPending ? (
+            <p className="m-0 mt-3 text-sm" style={{ color: "var(--dim)" }}>
+              Loading this week's pot race…
+            </p>
+          ) : potNotStarted ? (
+            <div
+              className="mt-3 rounded-xl px-3 py-3 text-sm text-center"
+              style={{ background: "var(--bg)", color: "var(--dim)" }}
+            >
+              Starts Monday, Dec 21 — credits received before then don't count
+              toward the pot. The first race opens Monday at 00:00 Astana time.
+            </div>
+          ) : potLeaders.length === 0 ? (
+            <div
+              className="mt-3 rounded-xl px-3 py-3 text-sm text-center"
+              style={{ background: "var(--bg)", color: "var(--dim)" }}
+            >
+              No thanks yet this week — the pot is wide open. Be the first to thank
+              someone kind and they'll top the pot board.
+            </div>
+          ) : (
+            <div className="mt-2">
+              {potLeaders.map((leader, idx) => {
+                const leaderName = personName(
+                  leader.displayName,
+                  leader.username,
+                  leader.fid,
+                );
+                return (
+                  <div
+                    key={leader.key}
+                    className="flex items-center gap-2.5 py-2"
+                    style={{
+                      borderTop: idx === 0 ? "none" : "1px solid var(--border)",
+                    }}
+                  >
+                    <span
+                      className="w-[26px] h-[26px] flex-none rounded-full flex items-center justify-center text-xs font-extrabold"
+                      style={{ background: "var(--gold-coin)", color: "#5C3D00" }}
+                    >
+                      {idx + 1}
+                    </span>
+                    <ProfileLink
+                      fid={leader.fid}
+                      username={leader.username}
+                      name={leaderName}
+                      className="flex items-center gap-2.5 flex-1 min-w-0"
+                    >
+                      <Avatar name={leaderName} pfpUrl={leader.pfpUrl} size={34} />
+                      <span className="flex-1 min-w-0">
+                        <b className="block text-sm leading-snug truncate">
+                          {leaderName}
+                        </b>
+                        <span
+                          className="text-xs font-bold block leading-snug"
+                          style={{ color: "var(--dim)" }}
+                        >
+                          {leader.receivedCount}{" "}
+                          {leader.receivedCount === 1 ? "thank" : "thanks"} received
+                          this week
+                        </span>
+                      </span>
+                    </ProfileLink>
+                    <span className="text-right flex-none">
+                      <b className="block text-sm leading-none">
+                        {leader.prizeUsdc} USDC
+                      </b>
+                      <span
+                        className="text-[11px] font-extrabold uppercase"
+                        style={{ color: "var(--gold)", letterSpacing: "0.04em" }}
+                      >
+                        would win
+                      </span>
+                    </span>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+
+          <p className="m-0 mt-3 text-sm leading-snug" style={{ color: "var(--dim)" }}>
+            Ranked by thanks <b style={{ color: "var(--text)" }}>received</b> this
+            week — not by giving and not by total score — so nobody can farm their
+            way in. You climb by being thanked.
+          </p>
+          <p className="m-0 mt-1.5 text-xs leading-snug" style={{ color: "var(--dim)" }}>
+            Display only — the app never holds the money. Winners are paid manually
+            with the tip feature above.
+          </p>
+        </section>
 
         {/* Standings */}
         <section

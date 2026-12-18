@@ -68,6 +68,36 @@ export interface Board {
     ethTotal: string;
     usdcTotal: string;
   };
+  // Weekly Kindness Pot: top 3 by credits received in the current
+  // calendar week (Monday 00:00 – Sunday 23:59, Asia/Almaty), ties
+  // by earliest received; prizes are the 50/30/20 split of
+  // totalUsdc (WEEKLY_KINDNESS_POT_USDC server-side). weekStart /
+  // weekEnd are the week's boundary instants; weekLabel is its
+  // short date range (e.g. "Dec 14–20"). Before the official
+  // start (WEEKLY_KINDNESS_POT_START_MS — Monday, Dec 21, 2026,
+  // 00:00 Asia/Almaty) hasStarted is false, startsAt / startLabel
+  // name that start, weekStart / weekEnd / weekLabel describe
+  // the first pot week (Dec 21–27), and leaders is empty.
+  kindnessPot: {
+    totalUsdc: number;
+    prizesUsdc: number[];
+    weekStart: string;
+    weekEnd: string;
+    weekLabel: string;
+    hasStarted: boolean;
+    startsAt: string;
+    startLabel: string;
+    leaders: {
+      key: string;
+      fid: number | null;
+      username: string | null;
+      displayName: string | null;
+      pfpUrl: string | null;
+      receivedCount: number;
+      prizeUsdc: number;
+      earliestReceivedAt: string;
+    }[];
+  };
 }
 
 export interface SearchUserResult {
