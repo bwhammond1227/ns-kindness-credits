@@ -99,6 +99,140 @@ const KEY = "kindness-credits:v2";
 const BLOB_PATH = "kindness-credits-v2.json";
 const CATEGORIES = ["helped", "ontime", "intro", "generous", "fixed", "gear", "shift"];
 const WEEK_MS = 7 * 24 * 3600 * 1000;
+// Weekly Kindness Pot — the single place the pot size lives. Change
+// this one constant and the split, the prizes, and the card all
+// follow. Display only: the app never custodies money; the owner
+// pays winners manually with the existing tip feature.
+const WEEKLY_KINDNESS_POT_USDC = 10;
+const WEEKLY_KINDNESS_POT_SPLIT = [0.5, 0.3, 0.2];
+// The Weekly Kindness Pot runs on a true calendar week in Astana:
+// Monday 00:00 through Sunday 23:59, Asia/Almaty. ("Most Thanked
+// this week" deliberately keeps its separate trailing-7-day window.)
+const POT_TIME_ZONE = "Asia/Almaty";
+
+// How far a time zone's wall clock is ahead of UTC at an instant, in
+// ms — derived from Intl formatting so no fixed offset is assumed.
+function tzOffsetMs(timeZone, dateMs) {
+  const dtf = new Intl.DateTimeFormat("en-US", {
+    timeZone,
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+    hour: "2-digit",
+    minute: "2-digit",
+    second: "2-digit",
+    hourCycle: "h23"
+  });
+  const parts = dtf.formatToParts(new Date(dateMs));
+  const get = (type) => {
+    const part = parts.find((p) => p.type === type);
+    return part ? Number(part.value) : 0;
+  };
+  const hourRaw = get("hour");
+  const hour = hourRaw === 24 ? 0 : hourRaw;
+  const asUtc = Date.UTC(
+    get("year"),
+    get("month") - 1,
+    get("day"),
+    hour,
+    get("minute"),
+    get("second")
+  );
+  return asUtc - Math.floor(dateMs / 1000) * 1000;
+}
+
+// The UTC instant of 00:00 wall-clock time on a calendar date in a
+// time zone. The offset is resolved twice so a zone change at
+// midnight still lands on the right instant.
+function wallMidnightToUtcMs(timeZone, year, month, day) {
+  const guess = Date.UTC(year, month - 1, day, 0, 0, 0);
+  const offset = tzOffsetMs(timeZone, guess);
+  let utc = guess - offset;
+  const offset2 = tzOffsetMs(timeZone, utc);
+  if (offset2 !== offset) utc = guess - offset2;
+  return utc;
+}
+
+// The current calendar week in POT_TIME_ZONE: Monday 00:00:00.000
+// through Sunday 23:59:59.999 local time, plus a short label for the
+// card ("Dec 14–20", or "Dec 29 – Jan 4" across a month boundary).
+function calendarWeekRange(nowMs) {
+  const dtf = new Intl.DateTimeFormat("en-US", {
+    timeZone: POT_TIME_ZONE,
+    year: "numeric",
+    month: "numeric",
+    day: "numeric",
+    weekday: "short"
+  });
+  const parts = dtf.formatToParts(new Date(nowMs));
+  const getStr = (type) => {
+    const part = parts.find((p) => p.type === type);
+    return part ? part.value : "";
+  };
+  const year = Number(getStr("year"));
+  const month = Number(getStr("month"));
+  const day = Number(getStr("day"));
+  const weekdayIndex = { Mon: 0, Tue: 1, Wed: 2, Thu: 3, Fri: 4, Sat: 5, Sun: 6 };
+  const daysSinceMonday = weekdayIndex[getStr("weekday")] || 0;
+  const monday = new Date(Date.UTC(year, month - 1, day - daysSinceMonday));
+  const monY = monday.getUTCFullYear();
+  const monM = monday.getUTCMonth() + 1;
+  const monD = monday.getUTCDate();
+  const nextMonday = new Date(Date.UTC(monY, monM - 1, monD + 7));
+  const startMs = wallMidnightToUtcMs(POT_TIME_ZONE, monY, monM, monD);
+  const nextMs = wallMidnightToUtcMs(
+    POT_TIME_ZONE,
+    nextMonday.getUTCFullYear(),
+    nextMonday.getUTCMonth() + 1,
+    nextMonday.getUTCDate()
+  );
+  const endMs = nextMs - 1;
+  const mdFmt = new Intl.DateTimeFormat("en-US", {
+    timeZone: POT_TIME_ZONE,
+    month: "numeric",
+    day: "numeric"
+  });
+  const startMd = mdFmt.formatToParts(new Date(startMs));
+  const endMd = mdFmt.formatToParts(new Date(endMs));
+  const mdGet = (mdParts, type) => {
+    const part = mdParts.find((p) => p.type === type);
+    return part ? Number(part.value) : 0;
+  };
+  const startMonth = mdGet(startMd, "month");
+  const endMonth = mdGet(endMd, "month");
+  const endDay = mdGet(endMd, "day");
+  const labelFmt = new Intl.DateTimeFormat("en-US", {
+    timeZone: POT_TIME_ZONE,
+    month: "short",
+    day: "numeric"
+  });
+  const startLabel = labelFmt.format(new Date(startMs));
+  const endLabel = labelFmt.format(new Date(endMs));
+  const label =
+    startMonth === endMonth
+      ? startLabel + "–" + endDay
+      : startLabel + " – " + endLabel;
+  return { startMs, endMs, label };
+}
+// Weekly Kindness Pot start — the competition officially starts
+// Monday, Dec 21, 2026 at 00:00 Asia/Almaty
+// (2026-12-20T19:00:00.000Z). Credits received before this instant
+// never count toward the pot — including the whole Dec 14–20 week —
+// even though they still count for scores, standings, Kindness
+// paid, and Most Thanked. Before this start the pot card shows the
+// pot amount, the 50/30/20 split, and "Starts Monday, Dec 21" with
+// no leaders and no prizes. From this instant onward the normal
+// calendar-week logic applies exactly as before: each Monday
+// 00:00 Asia/Almaty opens a new pot week, winners picked Sunday
+// night.
+const WEEKLY_KINDNESS_POT_START_MS = wallMidnightToUtcMs(
+  POT_TIME_ZONE,
+  2026,
+  12,
+  21
+);
+const WEEKLY_KINDNESS_POT_START_LABEL = "Monday, Dec 21";
+const WEEKLY_KINDNESS_POT_STARTS_LABEL = "Starts Monday, Dec 21";
 const DUPLICATE_WINDOW_MS = 15 * 60 * 1000;
 const RATE_LIMIT_PER_HOUR = 20;
 const PAIR_LIMIT_PER_DAY = 5;
@@ -516,8 +650,27 @@ function buildBoard(doc) {
   const rows = doc.credits.slice().sort((a, b) => b.createdAt - a.createdAt);
   const now = Date.now();
   const weekStart = now - WEEK_MS;
+  // The pot's calendar week (Mon 00:00 – Sun 23:59, Asia/Almaty),
+  // computed separately from the trailing-7-day window above, which
+  // only "Most Thanked this week" uses. Before
+  // WEEKLY_KINDNESS_POT_START_MS the pot has not started: the
+  // card describes the first pot week (the week containing the
+  // start, Dec 21–27) and no credit counts toward it yet.
+  const potHasStarted = now >= WEEKLY_KINDNESS_POT_START_MS;
+  const potWeek = potHasStarted
+    ? calendarWeekRange(now)
+    : calendarWeekRange(WEEKLY_KINDNESS_POT_START_MS);
+  const potEffectiveStartMs = Math.max(
+    potWeek.startMs,
+    WEEKLY_KINDNESS_POT_START_MS
+  );
 
   const people = new Map();
+  // Pot standings for the calendar week only: how many credits each
+  // person received inside it, and the earliest of those — the pot's
+  // tie-breaker (who was thanked first in the week ranks ahead).
+  const potReceivedCount = new Map();
+  const potEarliestReceived = new Map();
   // Tip totals in BigInt units, per giver and for the whole board.
   const tippedUnits = new Map();
   let communityEth = 0n;
@@ -558,7 +711,16 @@ function buildBoard(doc) {
       verified: true
     });
     recipient.received += 1;
-    if (thisWeek) recipient.receivedThisWeek += 1;
+    if (thisWeek) {
+      recipient.receivedThisWeek += 1;
+    }
+    if (potHasStarted && row.createdAt >= potEffectiveStartMs && row.createdAt <= potWeek.endMs) {
+      potReceivedCount.set(rKey, (potReceivedCount.get(rKey) || 0) + 1);
+      const prevEarliest = potEarliestReceived.get(rKey);
+      if (prevEarliest === undefined || row.createdAt < prevEarliest) {
+        potEarliestReceived.set(rKey, row.createdAt);
+      }
+    }
   }
   for (const person of people.values()) {
     person.score = 1000 + person.received * 50 + person.given * 20;
@@ -582,6 +744,38 @@ function buildBoard(doc) {
       displayName: p.displayName,
       pfpUrl: p.pfpUrl,
       count: p.receivedThisWeek
+    }));
+  const potPrizesUsdc = WEEKLY_KINDNESS_POT_SPLIT.map(
+    (share) => Math.round(WEEKLY_KINDNESS_POT_USDC * share * 100) / 100
+  );
+  const potLeaders = Array.from(people.values())
+    .filter((p) => (potReceivedCount.get(p.key) || 0) > 0)
+    .sort((a, b) => {
+      const ca = potReceivedCount.get(a.key) || 0;
+      const cb = potReceivedCount.get(b.key) || 0;
+      if (cb !== ca) return cb - ca;
+      const ea = potEarliestReceived.has(a.key)
+        ? potEarliestReceived.get(a.key)
+        : Number.MAX_SAFE_INTEGER;
+      const eb = potEarliestReceived.has(b.key)
+        ? potEarliestReceived.get(b.key)
+        : Number.MAX_SAFE_INTEGER;
+      return ea - eb;
+    })
+    .slice(0, 3)
+    .map((p, idx) => ({
+      key: p.key,
+      fid: p.fid,
+      username: p.username,
+      displayName: p.displayName,
+      pfpUrl: p.pfpUrl,
+      receivedCount: potReceivedCount.get(p.key) || 0,
+      prizeUsdc: potPrizesUsdc[idx] || 0,
+      earliestReceivedAt: new Date(
+        potEarliestReceived.has(p.key)
+          ? potEarliestReceived.get(p.key)
+          : potWeek.startMs
+      ).toISOString()
     }));
 
   return {
@@ -612,6 +806,17 @@ function buildBoard(doc) {
       tipCount,
       ethTotal: formatTipUnits(communityEth),
       usdcTotal: formatTipUnits(communityUsdc)
+    },
+    kindnessPot: {
+      totalUsdc: WEEKLY_KINDNESS_POT_USDC,
+      prizesUsdc: potPrizesUsdc,
+      weekStart: new Date(potWeek.startMs).toISOString(),
+      weekEnd: new Date(potWeek.endMs).toISOString(),
+      weekLabel: potWeek.label,
+      hasStarted: potHasStarted,
+      startsAt: new Date(WEEKLY_KINDNESS_POT_START_MS).toISOString(),
+      startLabel: WEEKLY_KINDNESS_POT_START_LABEL,
+      leaders: potHasStarted ? potLeaders : []
     }
   };
 }
