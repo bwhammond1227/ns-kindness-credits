@@ -1967,6 +1967,9 @@ export function App() {
           <p className="m-0 mt-0.5 text-sm" style={{ color: "var(--dim)" }}>
             Funded by @bhammond · paid out in tips
           </p>
+          <p className="m-0 mt-1 text-xs" style={{ color: "var(--dim)" }}>
+            Winners will be paid in USDC on base - kindness immortalized on-chain.
+          </p>
 
           {board.isPending ? (
             <p className="m-0 mt-3 text-sm" style={{ color: "var(--dim)" }}>
