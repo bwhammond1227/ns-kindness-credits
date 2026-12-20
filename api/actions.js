@@ -51,6 +51,14 @@ import fs from "node:fs";
 //   instead of inserting a second row.
 // - Duplicate guard: the same giver thanking the same person for the
 //   same category within 15 minutes is rejected.
+// - Per-pair daily limit: at most ONE regular credit per giver →
+//   recipient per Asia/Almaty calendar day (the same zone the Weekly
+//   Kindness Pot's calendar week runs on). A second thank-you to the
+//   same person on the same Almaty day is rejected with a plain
+//   message the give form displays. Tips are EXEMPT: a tip is a
+//   real-money payment backed by an on-chain transaction, so it
+//   records whenever it confirms — even to someone the giver already
+//   thanked today — and tip rows never count toward this limit.
 // - Rate limits: at most 20 plain credits per giver per rolling hour,
 //   and at most 5 credits from one giver to the same recipient per
 //   rolling 24 hours.
@@ -97,8 +105,23 @@ import fs from "node:fs";
 
 const KEY = "kindness-credits:v2";
 const BLOB_PATH = "kindness-credits-v2.json";
-const CATEGORIES = ["helped", "ontime", "intro", "generous", "fixed", "gear", "shift"];
+const CATEGORIES = ["helped", "intro", "generous", "fixed", "gear", "knowledge", "fed", "day"];
 const WEEK_MS = 7 * 24 * 3600 * 1000;
+// The UTC instant of 00:00 today in POT_TIME_ZONE (Asia/Almaty) —
+// the day boundary for the per-pair daily thank-you limit, derived
+// with the same Intl helpers as the pot's calendar week so no fixed
+// UTC offset is assumed.
+function calendarDayStartMs(nowMs) {
+  const dtf = new Intl.DateTimeFormat("en-US", {
+    timeZone: POT_TIME_ZONE,
+    year: "numeric",
+    month: "numeric",
+    day: "numeric"
+  });
+  const parts = dtf.formatToParts(new Date(nowMs));
+  const get = (type) => Number(parts.find((p) => p.type === type)?.value ?? "0");
+  return wallMidnightToUtcMs(POT_TIME_ZONE, get("year"), get("month"), get("day"));
+}
 // Weekly Kindness Pot — the single place the pot size lives. Change
 // this one constant and the split, the prizes, and the card all
 // follow. Display only: the app never custodies money; the owner
@@ -855,12 +878,18 @@ export function isNotificationUrl(raw) {
 }
 const CATEGORY_LABELS = {
   helped: "Helped out",
-  ontime: "On time",
   intro: "Great intro",
   generous: "Generous",
   fixed: "Fixed it",
   gear: "Lent gear",
+  knowledge: "Shared knowledge",
+  fed: "Fed me",
+  day: "Made my day",
+  // Retired categories: no longer accepted for new credits, but their
+  // labels stay so anything that still references them reads as it
+  // was written.
   shift: "Covered a shift",
+  ontime: "On time",
   tip: "On-chain tip"
 };
 
@@ -1014,6 +1043,19 @@ async function giveCredit(args) {
   const lastHour = mine.filter((row) => now - row.createdAt < 3600 * 1000);
   if (lastHour.length >= RATE_LIMIT_PER_HOUR) {
     throw new Error("That's a lot of kindness in one hour — take a breather and try again later.");
+  }
+  // Per-pair daily limit: one regular credit per giver → recipient
+  // per Asia/Almaty calendar day. `mine` holds only kind "credit"
+  // rows, so tips never count toward it — and recordTip carries
+  // no such check at all, so a tip to someone already thanked
+  // today still records.
+  const dayStartMs = calendarDayStartMs(now);
+  const thankedToday = mine.some(
+    (row) => row.recipientFid === recipientFid && row.createdAt >= dayStartMs
+  );
+  if (thankedToday) {
+    const who = recipient.username ? `@${recipient.username}` : (recipient.displayName ?? "them");
+    throw new Error(`You've already thanked ${who} today — you can thank them again tomorrow.`);
   }
   const pairToday = mine.filter(
     (row) => row.recipientFid === recipientFid && now - row.createdAt < 24 * 3600 * 1000
