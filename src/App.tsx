@@ -33,6 +33,7 @@ import {
 Backpack,
 BadgeCheck,
 Bell,
+BookOpen,
 ChevronDown,
 ChevronUp,
 Clock,
@@ -42,9 +43,12 @@ Gift,
 Handshake,
 Heart,
 Repeat,
+Rss,
 Search,
+Sun,
 Trophy,
 UserPlus,
+UtensilsCrossed,
 Wallet,
 Wrench,
 X,
@@ -66,22 +70,29 @@ type FarcasterUser,
 type Credit = Board["credits"][number];
 type Person = Board["standings"][number];
 type SearchUser = Awaited<ReturnType<typeof api.searchUsers>>["users"][number];
-type CategoryId = "helped" | "ontime" | "intro" | "generous" | "fixed" | "gear" | "shift";
+type CategoryId = "helped" | "intro" | "generous" | "fixed" | "gear" | "knowledge" | "fed" | "day";
 type AuthPayload = { token: string };
 
 const CATEGORIES: { id: CategoryId; label: string; cast: string; Icon: typeof Handshake }[] = [
   { id: "helped", label: "Helped out", cast: "for helping out", Icon: Handshake },
-  { id: "ontime", label: "On time", cast: "for showing up right on time", Icon: Clock },
   { id: "intro", label: "Great intro", cast: "for a great intro", Icon: UserPlus },
   { id: "generous", label: "Generous", cast: "for being generous", Icon: Gift },
   { id: "fixed", label: "Fixed it", cast: "for fixing it", Icon: Wrench },
   { id: "gear", label: "Lent gear", cast: "for lending me gear", Icon: Backpack },
-  { id: "shift", label: "Covered a shift", cast: "for covering for me", Icon: Repeat },
+  { id: "knowledge", label: "Shared knowledge", cast: "for sharing what you know", Icon: BookOpen },
+  { id: "fed", label: "Fed me", cast: "for feeding me", Icon: UtensilsCrossed },
+  { id: "day", label: "Made my day", cast: "for making my day", Icon: Sun },
 ];
 const TIP_CATEGORY = { label: "On-chain tip", Icon: Wallet };
+// Retired categories stay resolvable so credits already on the board keep
+// displaying with their original label — history is never rewritten.
+const LEGACY_CATEGORIES: { id: string; label: string; Icon: typeof Handshake }[] = [
+  { id: "shift", label: "Covered a shift", Icon: Repeat },
+  { id: "ontime", label: "On time", Icon: Clock },
+];
 function categoryMeta(id: string): { label: string; Icon: typeof Handshake } {
   if (id === "tip") return TIP_CATEGORY;
-  return CATEGORIES.find((c) => c.id === id) ?? CATEGORIES[0]!;
+  return CATEGORIES.find((c) => c.id === id) ?? LEGACY_CATEGORIES.find((c) => c.id === id) ?? CATEGORIES[0]!;
 }
 
 // Rank tiers, unchanged from v1.
@@ -512,6 +523,17 @@ export function App() {
   function scoreOfRecipient(credit: Credit): number | null {
     const person = standings.find((p) => p.fid === credit.recipientFid);
     return person?.score ?? null;
+  }
+
+  // ----- bottom tabs -----
+  // Three tabs over one mounted page: inactive panels are hidden with
+  // display:none, never unmounted, so switching tabs never reloads the
+  // board and never loses give-form state (recipient, category, note,
+  // wallet connection, pending-tip recovery).
+  const [activeTab, setActiveTab] = useState<"give" | "feed" | "standings">("give");
+  function switchTab(tab: "give" | "feed" | "standings") {
+    setActiveTab(tab);
+    window.scrollTo({ top: 0 });
   }
 
   // ----- toast -----
@@ -1171,7 +1193,7 @@ export function App() {
   return (
     <div className="min-h-screen" style={{ background: "var(--bg)", color: "var(--text)" }}>
       <SafeAreaTopScrim />
-      <div className="mx-auto max-w-[540px] px-4 pt-4 pb-14">
+      <div className="mx-auto max-w-[540px] px-4 pt-4 pb-28">
         {/* Header — compact, as in v1's final layout */}
         <header className="mb-3">
           <p
@@ -1189,6 +1211,8 @@ export function App() {
           </p>
         </header>
 
+        {/* ===== Give tab: identity, give form, your score, kindness paid ===== */}
+        <div style={{ display: activeTab === "give" ? undefined : "none" }}>
         {/* Identity strip */}
         <div
           className="rounded-2xl px-3.5 py-2.5 mb-3 text-sm"
@@ -1868,8 +1892,12 @@ export function App() {
           </div>
         ) : null}
 
-        {/* Weekly Kindness Pot — directly under the score card /
-            Kindness paid line, above the standings. Display only:
+        </div>
+
+        {/* ===== Standings tab, part 1: Weekly Kindness Pot, then standings ===== */}
+        <div style={{ display: activeTab === "standings" ? undefined : "none" }}>
+        {/* Weekly Kindness Pot — first card on the Standings tab.
+            Display only:
             the app never custodies money; the owner pays winners
             manually with the tip feature. Ranking is by credits
             received in the current calendar week (Monday 00:00 –
@@ -2027,7 +2055,7 @@ export function App() {
           </p>
           <p className="m-0 mt-1.5 text-xs leading-snug" style={{ color: "var(--dim)" }}>
             Display only — the app never holds the money. Winners are paid manually
-            with the tip feature above.
+            with the tip feature on the Give tab.
           </p>
         </section>
 
@@ -2125,6 +2153,10 @@ export function App() {
           </p>
         </section>
 
+        </div>
+
+        {/* ===== Feed tab: the Recent Kindness feed only ===== */}
+        <div style={{ display: activeTab === "feed" ? undefined : "none" }}>
         {/* Recent kindness feed */}
         <div className="flex items-baseline justify-between mt-5 mb-2 px-0.5">
           <h2 className="text-[17px] font-extrabold m-0">Recent kindness</h2>
@@ -2141,7 +2173,7 @@ export function App() {
             className="rounded-2xl px-3.5 py-5 text-center text-sm"
             style={{ background: "var(--surface)", border: "1px dashed var(--border)", color: "var(--dim)" }}
           >
-            No kindness yet. Fix that above — it takes ten seconds.
+            No kindness yet. Fix that on the Give tab — it takes ten seconds.
           </div>
         ) : (
           <div className="flex flex-col gap-2.5">
@@ -2256,6 +2288,10 @@ export function App() {
           </div>
         )}
 
+        </div>
+
+        {/* ===== Standings tab, part 2: Most thanked, after the standings ===== */}
+        <div style={{ display: activeTab === "standings" ? undefined : "none" }}>
         {/* Most thanked this week */}
         <section
           className="rounded-2xl p-3.5 mb-3"
@@ -2296,6 +2332,7 @@ export function App() {
             days.
           </p>
         </section>
+        </div>
 
         <p className="mt-5 text-xs leading-relaxed" style={{ color: "var(--dim)" }}>
           Every credit lives on the shared board — everyone sees the same feed, standings, and
@@ -2304,10 +2341,55 @@ export function App() {
         </p>
       </div>
 
+      {/* Bottom tab bar — fixed, thumb-reachable, safe-area aware.
+          Panels stay mounted (display:none), so switching never
+          reloads the board or loses form state. */}
+      <nav
+        aria-label="App sections"
+        className="fixed bottom-0 inset-x-0 z-40 pb-safe"
+        style={{ background: "var(--surface)", borderTop: "1px solid var(--border)" }}
+      >
+        <div className="mx-auto max-w-[540px] grid grid-cols-3">
+          {(
+            [
+              { id: "give", label: "Give", Icon: Heart },
+              { id: "feed", label: "Feed", Icon: Rss },
+              { id: "standings", label: "Standings", Icon: Trophy },
+            ] as const
+          ).map(({ id, label, Icon }) => {
+            const active = activeTab === id;
+            return (
+              <button
+                key={id}
+                type="button"
+                onClick={() => switchTab(id)}
+                aria-current={active ? "page" : undefined}
+                aria-label={`${label} tab`}
+                className="flex flex-col items-center justify-center gap-0.5 py-2"
+                style={{ color: active ? "var(--accent)" : "var(--dim)", minHeight: 52 }}
+              >
+                <Icon
+                  size={21}
+                  strokeWidth={active ? 2.6 : 2.2}
+                  fill={id === "give" && active ? "currentColor" : "none"}
+                  aria-hidden="true"
+                />
+                <span
+                  className="text-[11px] leading-tight"
+                  style={{ fontWeight: active ? 800 : 600 }}
+                >
+                  {label}
+                </span>
+              </button>
+            );
+          })}
+        </div>
+      </nav>
+
       {toast ? (
         <div
           role="status"
-          className="fixed left-1/2 -translate-x-1/2 bottom-safe-offset-6 z-50 max-w-[92vw] rounded-full px-4 py-2.5 text-sm font-bold text-white shadow-lg text-center"
+          className="fixed left-1/2 -translate-x-1/2 bottom-safe-offset-24 z-50 max-w-[92vw] rounded-full px-4 py-2.5 text-sm font-bold text-white shadow-lg text-center"
           style={{ background: "var(--plum-deep)" }}
         >
           {toast}
