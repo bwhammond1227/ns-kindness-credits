@@ -73,7 +73,7 @@ import fs from "node:fs";
 //   wallet provider, exactly as in the artifact build; the guards
 //   above are what the server itself enforces.
 //
-// Weekly Kindness Pot escrow (week 2 onward): from Monday Dec 28,
+// Weekly Kindness Pot escrow (from week 1): from Monday Dec 21,
 // 2026 the pot lives in the KindnessPot escrow contract on Base
 // (contracts/KindnessPot.sol in this repo). Anyone can contribute
 // USDC to the current week's bucket on-chain; the app only RECORDS
@@ -289,18 +289,20 @@ const WEEKLY_KINDNESS_POT_START_MS = wallMidnightToUtcMs(
 );
 const WEEKLY_KINDNESS_POT_START_LABEL = "Monday, Dec 21";
 const WEEKLY_KINDNESS_POT_STARTS_LABEL = "Starts Monday, Dec 21";
-// Weekly Kindness Pot escrow start — from Monday, Dec 28, 2026
-// (00:00 Asia/Almaty = 2026-12-27T19:00:00.000Z) the pot is the
+// Weekly Kindness Pot escrow start — from Monday, Dec 21, 2026
+// (00:00 Asia/Almaty = 2026-12-20T19:00:00.000Z) the pot is the
 // on-chain KindnessPot escrow: anyone can contribute USDC to the
 // current week's bucket and the owner finalizes each week on-chain.
-// Week 1 (Dec 21–27) stays Ben-funded and paid manually, exactly as
-// announced. Computed with the same Intl wall-midnight helper as the
-// pot start, so the two gates can never disagree about the calendar.
+// The escrow was originally scheduled to start with week 2
+// (Dec 28), but Ben switched it on during week 1 (Dec 22, 2026),
+// so the escrow start is the same instant as the pot start.
+// Computed with the same Intl wall-midnight helper as the pot
+// start, so the two gates can never disagree about the calendar.
 const WEEKLY_KINDNESS_POT_ESCROW_START_MS = wallMidnightToUtcMs(
   POT_TIME_ZONE,
   2026,
   12,
-  28
+  21
 );
 // The pot owner's Farcaster fid (@bhammond). The KindnessPot
 // contract's owner is his wallet (0x222f…3969, his verified Farcaster
@@ -1471,7 +1473,7 @@ async function recordPotContribution(args) {
   const now = Date.now();
   if (now < WEEKLY_KINDNESS_POT_ESCROW_START_MS) {
     throw new Error(
-      "The on-chain pot opens Monday, Dec 28 — contributions aren't being recorded yet."
+      "The on-chain pot opens Monday, Dec 21 — contributions aren't being recorded yet."
     );
   }
   const currentWeekId = Math.floor(calendarWeekRange(now).startMs / 1000);
