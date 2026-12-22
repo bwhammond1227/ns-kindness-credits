@@ -408,7 +408,7 @@ async function watchReceipt(
 
 // ---------- Weekly Kindness Pot escrow (Base) ----------
 //
-// From week 2 (Monday, Dec 28, 2026) the Weekly Kindness Pot lives in
+// From week 1 (Monday, Dec 21, 2026) the Weekly Kindness Pot lives in
 // the KindnessPot escrow contract on Base (contracts/KindnessPot.sol
 // in this app's source): anyone can contribute USDC to the current
 // week's bucket, and the owner finalizes each week on-chain — the
@@ -423,8 +423,8 @@ async function watchReceipt(
 // server-side). The constant stays EMPTY in normal operation.
 // While the effective address is empty — and before the escrow
 // start the server reports — none of the escrow UI renders and
-// the pot card behaves exactly as it did for week 1 (Ben-funded,
-// paid manually).
+// the pot card behaves exactly as it did before the escrow
+// existed (display-only, winners paid manually).
 export const KINDNESS_POT_CONTRACT_ADDRESS = "";
 // The KindnessPot creation bytecode, copied byte-exact from
 // contracts/KindnessPot.json's "bytecode" field (compiled from
@@ -1138,7 +1138,7 @@ export function App() {
 
   // ----- Weekly Kindness Pot escrow (contribute + finalize) -----
   // All of this renders only in escrow mode (contract address set +
-  // on/after the Dec 28, 2026 start the server reports). The flows
+  // on/after the escrow start the server reports). The flows
   // reuse the tip flow's wallet plumbing — the same balances-up-front
   // pre-checks, the same 30-second slow-wait with cancel, and the
   // wallet's own error messages — with their own state, so the tip
@@ -1189,7 +1189,7 @@ export function App() {
   // also carries a recovery field — paste an existing deployment's
   // transaction hash and the app records that deployment from its
   // public-RPC receipt instead. The panel is NOT gated on the
-  // Dec 28 escrow start — the contract has to exist before
+  // escrow start — the contract has to exist before
   // contributions can open — but deploying changes nothing else:
   // contribute and finalize still wait for an address AND the gate.
   const [deployStatus, setDeployStatus] = useState<{ msg: ReactNode; isErr: boolean } | null>(null);
@@ -1372,8 +1372,8 @@ export function App() {
         await api.setPotContractAddress({ auth, address: contractAddress, txHash: hash });
         sayDeploy(
           <>
-            Pot contract live: {contractAddress}. Contributions open Monday, Dec 28 — the
-            pot card switches to the on-chain pot then.{" "}
+            Pot contract live: {contractAddress}. Contributions are open — the
+            pot card now shows the on-chain pot.{" "}
             <a
               href={`https://basescan.org/address/${contractAddress}`}
               target="_blank"
@@ -1464,8 +1464,8 @@ export function App() {
       await api.setPotContractAddress({ auth, address: contractAddress, txHash });
       sayDeploy(
         <>
-          Pot contract live: {contractAddress}. Contributions open Monday, Dec 28 — the
-          pot card switches to the on-chain pot then.{" "}
+          Pot contract live: {contractAddress}. Contributions are open — the
+          pot card now shows the on-chain pot.{" "}
           <a
             href={`https://basescan.org/address/${contractAddress}`}
             target="_blank"
@@ -2397,7 +2397,7 @@ export function App() {
       ? KINDNESS_POT_CONTRACT_ADDRESS
       : (kindnessPot?.contractAddress ?? "");
   // Escrow mode: an effective contract address exists AND the
-  // week-2 gate (Monday, Dec 28, 2026, 00:00 Asia/Almaty — the
+  // escrow gate (Monday, Dec 21, 2026, 00:00 Asia/Almaty — the
   // instant the server reports as escrowStartsAt, computed
   // server-side with the pot's own calendar helpers) has passed.
   // Outside escrow mode nothing about the pot card changes.
@@ -2456,7 +2456,7 @@ export function App() {
   return (
     <div className="min-h-screen" style={{ background: "var(--bg)", color: "var(--text)" }}>
       <SafeAreaTopScrim />
-      <div className="mx-auto max-w-[540px] px-4 pt-4 pb-28">
+      <div className="mx-auto max-w-[540px] px-4 pt-4 pb-36">
         {/* Header — compact, as in v1's final layout */}
         <header className="mb-3">
           <p
@@ -3160,16 +3160,15 @@ export function App() {
         {/* ===== Pot tab, part 1: the Weekly Kindness Pot card ===== */}
         <div style={{ display: activeTab === "pot" ? undefined : "none" }}>
         {/* Weekly Kindness Pot — the Pot tab's card.
-            Week 1 (Dec 21–27, 2026): display only — the app never
-            custodies money; the owner pays winners manually with
-            the tip feature. From week 2 (Dec 28, 2026) in escrow
-            mode (an effective contract address — the build-time
-            constant or the server-stored one from Ben's in-app
-            deployment — plus the gate passed) the card additionally
-            shows the live on-chain
+            The app never custodies money. In escrow mode (an
+            effective contract address — the build-time constant or
+            the server-stored one from Ben's in-app deployment —
+            plus the gate passed) the card shows the live on-chain
             pot total, the contributor list, the contribute flow,
             and the owner's finalize panel — the money itself lives
-            in the KindnessPot contract, never in the app. Ranking
+            in the KindnessPot contract, never in the app. Outside
+            escrow mode the card is display-only and the owner pays
+            winners manually with the tip feature. Ranking
             is by credits received in the current calendar week
             (Monday 00:00 – Sunday 23:59, Asia/Almaty), ties by
             earliest received. Before the official start (Monday,
@@ -3345,9 +3344,9 @@ export function App() {
             </div>
           )}
 
-          {/* ===== Escrow (week 2 onward): contributors, contribute,
-              finalize. Rendered only in escrow mode — contract address
-              set and the Dec 28, 2026 gate passed. ===== */}
+          {/* ===== Escrow: contributors, contribute, finalize.
+              Rendered only in escrow mode — contract address set
+              and the escrow gate passed. ===== */}
           {escrowActive && potContributions.length > 0 ? (
             <div className="mt-3">
               <p
@@ -3702,7 +3701,7 @@ export function App() {
               Renders only for Ben (fid 3354673) while no effective
               contract address exists, and only once the board has
               loaded (so a stored address is never missed). Not
-              gated on the Dec 28 escrow start: the contract has to
+              gated on the escrow start: the contract has to
               exist before contributions can open. Everyone else —
               and Ben once the address is set — never sees this. ===== */}
           {isPotOwner && kindnessPot !== null && potContractAddress === "" ? (
@@ -3717,7 +3716,7 @@ export function App() {
                 contract on Base from your connected wallet. That wallet becomes the
                 contract's permanent owner — and the only one that can finalize each
                 week — so it has to be your pot wallet, 0x222f…3969. Contributions open
-                Monday, Dec 28, once the contract is live.
+                as soon as the contract is live.
               </p>
               <div className="flex items-center gap-2.5 mt-3">
                 <button
@@ -4033,15 +4032,32 @@ export function App() {
                           {personName(person.displayName, person.username, person.fid)}
                         </b>
                         <span
-                          className="text-xs font-bold block leading-snug"
-                          style={{
-                            color: "var(--dim)",
-                            whiteSpace: "nowrap",
-                            overflow: "hidden",
-                            textOverflow: "ellipsis",
-                          }}
+                          className="flex items-baseline gap-1 leading-snug"
+                          style={{ minWidth: 0 }}
                         >
-                          {tierLabelAt(person.score)} · {person.received} received · {person.given} given
+                          <span
+                            className="text-xs font-bold"
+                            style={{
+                              color: "var(--dim)",
+                              whiteSpace: "nowrap",
+                              overflow: "hidden",
+                              textOverflow: "ellipsis",
+                              minWidth: 0,
+                            }}
+                          >
+                            {tierLabelAt(person.score)}
+                          </span>
+                          <span
+                            className="text-xs font-bold"
+                            style={{
+                              color: "var(--dim)",
+                              whiteSpace: "nowrap",
+                              flexShrink: 0,
+                              minWidth: "max-content",
+                            }}
+                          >
+                            · {person.received} received · {person.given} given
+                          </span>
                         </span>
                       </span>
                     </ProfileLink>
@@ -4288,8 +4304,19 @@ export function App() {
           reloads the board or loses form state. */}
       <nav
         aria-label="App sections"
-        className="fixed bottom-0 inset-x-0 z-40 pb-safe"
-        style={{ background: "var(--surface)", borderTop: "1px solid var(--border)" }}
+        className="fixed bottom-0 inset-x-0 z-40"
+        style={{
+          background: "var(--surface)",
+          borderTop: "1px solid var(--border)",
+          // Lift the tappable row clear of the iPhone home-indicator
+          // zone: the safe-area inset PLUS a fixed 12px, so the bar
+          // sits visibly higher even where the inset is 0. (The
+          // pb-safe class this nav carried before is not defined in
+          // any stylesheet — the bar was getting no safe-area
+          // padding at all, which is why the tabs sat in the
+          // home-gesture zone.)
+          paddingBottom: "calc(env(safe-area-inset-bottom) + 12px)",
+        }}
       >
         <div className="mx-auto max-w-[540px] grid grid-cols-4">
           {(
@@ -4308,8 +4335,8 @@ export function App() {
                 onClick={() => switchTab(id)}
                 aria-current={active ? "page" : undefined}
                 aria-label={`${label} tab`}
-                className="flex flex-col items-center justify-center gap-0.5 py-2"
-                style={{ color: active ? "var(--accent)" : "var(--dim)", minHeight: 52 }}
+                className="flex flex-col items-center justify-center gap-0.5 py-3"
+                style={{ color: active ? "var(--accent)" : "var(--dim)", minHeight: 60 }}
               >
                 <Icon
                   size={21}

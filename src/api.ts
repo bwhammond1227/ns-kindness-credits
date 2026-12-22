@@ -81,10 +81,10 @@ export interface Board {
   // 00:00 Asia/Almaty) hasStarted is false, startsAt / startLabel
   // name that start, weekStart / weekEnd / weekLabel describe
   // the first pot week (Dec 21–27), and leaders is empty.
-  // Escrow fields (week 2 onward): weekId is the current pot week's
+  // Escrow fields (from week 1): weekId is the current pot week's
   // Monday 00:00 Asia/Almaty in unix SECONDS (the KindnessPot
-  // contract's weekId); escrowStartsAt is the week-2 gate instant
-  // (Monday, Dec 28, 2026, 00:00 Asia/Almaty); contributions are
+  // contract's weekId); escrowStartsAt is the escrow gate instant
+  // (Monday, Dec 21, 2026, 00:00 Asia/Almaty); contributions are
   // this week's recorded on-chain pot contributions (kind "pot"
   // rows — excluded from the feed, standings, scores, and Kindness
   // paid); lastWeek is the previous calendar week once it was an
