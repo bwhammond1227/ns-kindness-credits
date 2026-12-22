@@ -93,11 +93,12 @@ transaction confirms.
   Dec 21 onward it shows the current top 3, their received counts
   and would-win prizes, "Winners picked Sunday night ·
   <weekLabel>", and "Funded by @bhammond · paid out in tips".
-  Week 1 is display only — the app never custodies money; winners
-  are paid manually with the existing tip feature. From week 2 the
-  pot moves to the KindnessPot escrow contract (see "Weekly
-  Kindness Pot escrow" below); until Ben deploys the contract and
-  its address is set, the card keeps the week-1 behavior.
+  The pot lives in the KindnessPot escrow contract from week 1
+  (see "Weekly Kindness Pot escrow" below) — Ben switched the
+  escrow on during week 1 (Dec 22, 2026) instead of waiting for
+  week 2. Before the contract was deployed and its address set,
+  the card was display-only and winners were paid manually with
+  the existing tip feature.
 - `api/webhook.js` — the Farcaster mini app webhook at `/api/webhook`
   (the manifest's `webhookUrl`). It receives client lifecycle events
   (JSON Farcaster Signature envelope), and stores / deletes
@@ -218,11 +219,11 @@ when someone thanks them:
   SDK's `addMiniApp` action) — shows only inside a Farcaster client,
   and hides for good once the app is added or the line is dismissed.
 
-## Weekly Kindness Pot escrow (week 2 — one step remains)
+## Weekly Kindness Pot escrow
 
-Week 1 (Dec 21–27, 2026) runs exactly as announced: Ben funds 10 USDC
-and pays the winners manually. From week 2 (Monday, Dec 28, 2026,
-00:00 Asia/Almaty) the pot becomes the on-chain escrow in
+From week 1 (Monday, Dec 21, 2026, 00:00 Asia/Almaty) the pot is
+the on-chain escrow (Ben switched the escrow on during week 1,
+on Dec 22, instead of waiting for week 2) in
 `contracts/KindnessPot.sol`: a minimal USDC escrow on Base (token
 `0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913`). Anyone can
 `contribute(weekId, amount)` USDC into a week's bucket (weekId = the
@@ -238,8 +239,9 @@ upgradeability — the owner can only trigger the fixed split.
 
 The app side is built and gated: while `KINDNESS_POT_CONTRACT_ADDRESS`
 in `src/App.tsx` is empty, none of the escrow UI exists and the pot
-card behaves exactly as in week 1. Once the address is set AND the
-date reaches Monday, Dec 28, 2026, the card shows the live pot total
+card behaves exactly as it did before the escrow. Once the
+address is set AND the date reaches Monday, Dec 21, 2026, the card
+shows the live pot total
 read from the contract (public Base RPC `eth_call`, no wallet
 needed), a "Contribute to the pot" flow (1 / 2 / 5 USDC presets plus
 a custom amount; USDC approve then contribute through the member's
