@@ -73,6 +73,15 @@
 //   wallet), the week must have ended and not already be finalized,
 //   and the winners + amounts are stored verbatim from the client's
 //   confirmed split so the card can show "Paid out on-chain".
+// - Chain-sync backstop: recordPotContribution is only the fast
+//   path — the record call can silently never land after a wallet
+//   confirms (Ben's 10 USDC seed, Dec 22, 2026: on-chain in the
+//   contract, missing from the board). getBoard therefore also
+//   reconciles the contributor list from the contract's Contributed
+//   events (see syncPotContributionsFromChain below): an incremental
+//   eth_getLogs scan from a pot_settings block watermark inserts
+//   any missing contribution in the same row shape, so the list is
+//   rebuilt from the chain and can never drift from it.
 // - `setPotContractAddress` is the one-time setup that turns the
 //   escrow on: Ben deploys KindnessPot from his wallet inside the
 //   mini app (his pot wallet lives only in his Farcaster wallet, so
@@ -316,10 +325,12 @@ const POT_OWNER_FID = 3354673;
 // from the app afterwards.
 const POT_CONTRACT_ADDRESS_KEY = "pot_contract_address";
 const POT_CONTRACT_TX_HASH_KEY = "pot_contract_tx_hash";
-// Public Base RPC — used server-side for exactly one thing:
-// verifying a KindnessPot deployment receipt before its address is
-// stored (setPotContractAddress). Everything else on-chain stays
-// with the client's wallet provider, as before.
+// Public Base RPC — used server-side for the pot escrow's chain
+// reads: verifying a KindnessPot deployment receipt before its
+// address is stored (setPotContractAddress) and scanning the
+// contract's Contributed events for the contributor-list chain
+// sync (syncPotContributionsFromChain). Everything else on-chain
+// stays with the client's wallet provider, as before.
 const BASE_RPC_URL = "https://mainnet.base.org";
 
 async function baseRpc(method: string, params: unknown[]): Promise<unknown> {
@@ -354,6 +365,358 @@ async function readPotContractAddress(
     .from(schema.potSettings)
     .where(eq(schema.potSettings.key, POT_CONTRACT_ADDRESS_KEY));
   return row?.value ?? null;
+}
+
+// ---------- Weekly Kindness Pot: contributor chain sync ----------
+//
+// The reconciliation described in the header: getBoard runs this
+// before computing the board whenever a pot contract address is
+// stored, and it inserts a kind "pot" row — in exactly the shape
+// recordPotContribution writes — for every on-chain contribution
+// the board is missing. Design constraints:
+// - Incremental: a block watermark lives in pot_settings
+//   (POT_CHAIN_SYNC_BLOCK_KEY) and advances only over fully
+//   scanned ranges, so each run costs a handful of eth_getLogs
+//   calls over new blocks, not a rescan of history.
+// - Idempotent: a contribution is keyed by its transaction hash,
+//   the same one-row-per-transaction guard recordPotContribution
+//   enforces (backed by the credits_tx_hash_unique index), so
+//   concurrent or repeated runs can never double-insert.
+// - Gentle: 2,000-block chunks (inside the public RPC's range
+//   limits), a per-run chunk cap, a 2-block confirmation lag (a
+//   log a reorg later removes is never recorded; `removed` logs
+//   are skipped too), and a per-process throttle + in-flight
+//   dedupe so a busy board doesn't hammer the RPC.
+// - Failure-swallowing: any RPC or store error aborts the run
+//   silently with the watermark wherever the last fully scanned
+//   chunk left it — the board must never break because Base is
+//   unreachable, and the next getBoard retries.
+
+// keccak256("Contributed(uint256,address,uint256)") — the
+// KindnessPot contract's contribution event (contracts/
+// KindnessPot.sol): topics are [signature, weekId, from] and the
+// data word is the USDC amount in 6-decimal base units.
+const POT_CONTRIBUTED_EVENT_TOPIC =
+  "0xb2ed2e021651f85a4754a44651fc09ac5141bc0329ce4dfe8dd712a5d04a8b39";
+// pot_settings key for the chain-sync watermark: the last Base
+// block fully scanned for Contributed events.
+const POT_CHAIN_SYNC_BLOCK_KEY = "pot_chain_sync_last_block";
+// The block the recorded KindnessPot contract was deployed in —
+// its deployment transaction's receipt (tx 0xcf1f84e9…, read from
+// Base on Dec 22, 2026) names block 73686270. The first sync
+// starts there when the receipt can't be read back from the
+// stored deployment hash; no pot event can exist before it.
+const POT_CONTRACT_DEPLOY_BLOCK = 73686270;
+const POT_SYNC_CHUNK_BLOCKS = 2000;
+const POT_SYNC_MAX_CHUNKS = 12;
+const POT_SYNC_CONFIRMATIONS = 2;
+const POT_SYNC_THROTTLE_MS = 20_000;
+// Contributor resolution is capped per run so a burst of new
+// contributions can't turn one getBoard into dozens of Warpcast
+// lookups; unresolved contributors are retried on a later run
+// (their row is already recorded under the shortened address —
+// only the identity snapshot would improve, and the address book
+// below is rebuilt on its TTL).
+const POT_SYNC_MAX_PROFILE_LOOKUPS = 20;
+const POT_ADDRESS_BOOK_TTL_MS = 10 * 60 * 1000;
+
+type PotDb = ReturnType<Ctx["db"]>;
+
+// USDC amounts from the chain arrive as integer base units (6
+// decimals). Stored contribution amounts use the same plain
+// decimal strings recordPotContribution accepts ("10", "10.5").
+function formatUsdcBaseUnits(raw: bigint): string {
+  const whole = raw / 1_000_000n;
+  const frac = raw % 1_000_000n;
+  if (frac === 0n) return whole.toString();
+  const fracStr = frac.toString().padStart(6, "0").replace(/0+$/, "");
+  return `${whole.toString()}.${fracStr}`;
+}
+
+// "0x222f…3969" — the display identity for a contributor whose
+// wallet no known Farcaster account has verified.
+function shortAddress(addressLower: string): string {
+  return `${addressLower.slice(0, 6)}…${addressLower.slice(-4)}`;
+}
+
+async function writePotChainWatermark(db: PotDb, block: number): Promise<void> {
+  await db
+    .insert(schema.potSettings)
+    .values({ key: POT_CHAIN_SYNC_BLOCK_KEY, value: String(block) })
+    .onConflictDoUpdate({
+      target: schema.potSettings.key,
+      set: { value: String(block) },
+    });
+}
+
+// The block timestamp (unix seconds) for a log's block, cached
+// per sync run — contributions are rare, so this is a call or
+// two, never one per log.
+async function baseBlockTimestampSec(
+  blockNumber: number,
+  cache: Map<number, number>,
+): Promise<number | null> {
+  const cached = cache.get(blockNumber);
+  if (cached !== undefined) return cached;
+  const block = (await baseRpc("eth_getBlockByNumber", [
+    `0x${blockNumber.toString(16)}`,
+    false,
+  ])) as { timestamp?: unknown } | null;
+  const ts =
+    block && typeof block.timestamp === "string"
+      ? Number.parseInt(block.timestamp, 16)
+      : NaN;
+  if (!Number.isInteger(ts) || ts <= 0) return null;
+  cache.set(blockNumber, ts);
+  return ts;
+}
+
+// Address → Farcaster profile, built from the verified Ethereum
+// addresses of the fids this board already knows (the pot owner
+// first, then everyone who has given or received a credit) — the
+// same Warpcast extras.ethWallets data that powers the tip form's
+// wallet auto-link, walked in reverse. Cached in-process: the
+// checked-fid set means each known fid is looked up at most once
+// per TTL window, however many contributions arrive.
+type PotAddressBook = {
+  builtAt: number;
+  byAddress: Map<string, FarcasterProfile>;
+  checkedFids: Set<number>;
+};
+let potAddressBook: PotAddressBook | null = null;
+
+async function resolvePotContributor(
+  addressLower: string,
+  candidateFids: number[],
+): Promise<FarcasterProfile | null> {
+  if (
+    !potAddressBook ||
+    Date.now() - potAddressBook.builtAt > POT_ADDRESS_BOOK_TTL_MS
+  ) {
+    potAddressBook = {
+      builtAt: Date.now(),
+      byAddress: new Map(),
+      checkedFids: new Set(),
+    };
+  }
+  const book = potAddressBook;
+  const known = book.byAddress.get(addressLower);
+  if (known) return known;
+  let lookups = 0;
+  for (const fid of candidateFids) {
+    if (book.checkedFids.has(fid)) continue;
+    if (lookups >= POT_SYNC_MAX_PROFILE_LOOKUPS) break;
+    book.checkedFids.add(fid);
+    lookups += 1;
+    const profile = await resolveProfile(fid);
+    if (!profile) continue;
+    for (const addr of profile.verifiedEthAddresses) {
+      book.byAddress.set(addr.toLowerCase(), profile);
+    }
+    const hit = book.byAddress.get(addressLower);
+    if (hit) return hit;
+  }
+  return null;
+}
+
+// One reconciliation pass. Returns true when it inserted at least
+// one row (the caller re-reads the credits table so the response
+// it is building already includes them). Throws on RPC/store
+// errors — the wrapper below swallows them.
+async function runPotChainSync(
+  db: PotDb,
+  contractAddress: string,
+  rows: CreditRow[],
+): Promise<boolean> {
+  // Watermark: the last fully scanned block. On the first run it
+  // starts just before the contract's deployment block — read
+  // back from the stored deployment transaction's receipt when
+  // possible, else the known deployment block constant.
+  const [wmRow] = await db
+    .select()
+    .from(schema.potSettings)
+    .where(eq(schema.potSettings.key, POT_CHAIN_SYNC_BLOCK_KEY));
+  let watermark = wmRow ? Number.parseInt(wmRow.value, 10) : NaN;
+  if (!Number.isInteger(watermark) || watermark < 0) {
+    let startBlock = POT_CONTRACT_DEPLOY_BLOCK;
+    const [txRow] = await db
+      .select()
+      .from(schema.potSettings)
+      .where(eq(schema.potSettings.key, POT_CONTRACT_TX_HASH_KEY));
+    if (txRow) {
+      try {
+        const receipt = (await baseRpc("eth_getTransactionReceipt", [
+          txRow.value,
+        ])) as { blockNumber?: unknown } | null;
+        const bn =
+          receipt && typeof receipt.blockNumber === "string"
+            ? Number.parseInt(receipt.blockNumber, 16)
+            : NaN;
+        if (Number.isInteger(bn) && bn > 0) startBlock = bn;
+      } catch {
+        // Keep the constant fallback.
+      }
+    }
+    watermark = startBlock - 1;
+  }
+
+  const headHex = (await baseRpc("eth_blockNumber", [])) as string | null;
+  const head = typeof headHex === "string" ? Number.parseInt(headHex, 16) : NaN;
+  if (!Number.isInteger(head)) return false;
+  const target = head - POT_SYNC_CONFIRMATIONS;
+  if (target <= watermark) {
+    // Nothing to scan — but pin a first-run watermark so the
+    // start block is stored even before any chunk is scanned.
+    if (!wmRow) await writePotChainWatermark(db, watermark);
+    return false;
+  }
+
+  // Only escrow-era weeks are synced: the contract itself was
+  // deployed after the escrow start, so this is defence in depth.
+  const escrowWeekIdSec = Math.floor(WEEKLY_KINDNESS_POT_ESCROW_START_MS / 1000);
+  const knownTx = new Set<string>();
+  for (const row of rows) {
+    if (row.txHash) knownTx.add(row.txHash.toLowerCase());
+  }
+  // Candidate fids for contributor resolution: the pot owner
+  // first, then everyone the board already knows.
+  const candidateFids: number[] = [POT_OWNER_FID];
+  const seenFids = new Set<number>(candidateFids);
+  for (const row of rows) {
+    for (const fid of [row.giverFid, row.recipientFid]) {
+      if (fid !== null && fid > 0 && !seenFids.has(fid)) {
+        seenFids.add(fid);
+        candidateFids.push(fid);
+      }
+    }
+  }
+
+  const blockTsCache = new Map<number, number>();
+  let insertedAny = false;
+  let cursor = watermark;
+  let chunks = 0;
+  while (cursor < target && chunks < POT_SYNC_MAX_CHUNKS) {
+    const chunkEnd = Math.min(cursor + POT_SYNC_CHUNK_BLOCKS, target);
+    const logs = (await baseRpc("eth_getLogs", [
+      {
+        address: contractAddress,
+        fromBlock: `0x${(cursor + 1).toString(16)}`,
+        toBlock: `0x${chunkEnd.toString(16)}`,
+        topics: [POT_CONTRIBUTED_EVENT_TOPIC],
+      },
+    ])) as Array<Record<string, unknown>> | null;
+    if (!Array.isArray(logs)) return insertedAny;
+    for (const log of logs) {
+      if (log.removed === true) continue;
+      const topics = Array.isArray(log.topics) ? log.topics : [];
+      const weekTopic = topics[1];
+      const fromTopic = topics[2];
+      const txHashRaw = log.transactionHash;
+      const blockHex = log.blockNumber;
+      if (
+        typeof weekTopic !== "string" ||
+        typeof fromTopic !== "string" ||
+        typeof txHashRaw !== "string" ||
+        typeof blockHex !== "string"
+      ) {
+        continue;
+      }
+      let weekId = 0;
+      let amountRaw = 0n;
+      try {
+        weekId = Number(BigInt(weekTopic));
+        amountRaw = BigInt(typeof log.data === "string" ? log.data : "0x0");
+      } catch {
+        continue;
+      }
+      const fromAddress = `0x${fromTopic.slice(-40)}`.toLowerCase();
+      const txHash = txHashRaw.toLowerCase();
+      if (!Number.isInteger(weekId) || weekId < escrowWeekIdSec) continue;
+      if (!ETH_ADDRESS_PATTERN.test(fromAddress) || amountRaw <= 0n) continue;
+      if (!/^0x[0-9a-f]{64}$/.test(txHash) || knownTx.has(txHash)) continue;
+      const blockNumber = Number.parseInt(blockHex, 16);
+      if (!Number.isInteger(blockNumber)) continue;
+      // The row's createdAt is the contribution's block time.
+      // Some RPCs stamp logs directly; otherwise fetch the block.
+      // If neither works, stop BEFORE the watermark can pass this
+      // log — a later run retries with the date intact.
+      let tsSec = await baseBlockTimestampSec(blockNumber, blockTsCache);
+      if (tsSec === null && typeof log.blockTimestamp === "string") {
+        const parsed = Number.parseInt(log.blockTimestamp, 16);
+        if (Number.isInteger(parsed) && parsed > 0) tsSec = parsed;
+      }
+      if (tsSec === null) return insertedAny;
+      const profile = await resolvePotContributor(fromAddress, candidateFids);
+      const displayName = profile?.displayName ?? shortAddress(fromAddress);
+      try {
+        await db.insert(schema.credits).values({
+          kind: "pot",
+          giverFid: profile?.fid ?? null,
+          giverUsername: profile?.username ?? null,
+          giverDisplayName: displayName,
+          giverPfpUrl: profile?.pfpUrl ?? null,
+          giverVerified: profile !== null,
+          // Same self-snapshot recordPotContribution writes: a
+          // contribution is to the pot, not to a person, and
+          // getBoard excludes kind "pot" rows from every person
+          // aggregate. An unresolved contributor files under fid
+          // 0 with the shortened address as the display name.
+          recipientFid: profile?.fid ?? 0,
+          recipientUsername: profile?.username ?? null,
+          recipientDisplayName: displayName,
+          recipientPfpUrl: profile?.pfpUrl ?? null,
+          category: "pot",
+          note: "",
+          txHash,
+          tipToken: "USDC",
+          tipAmount: formatUsdcBaseUnits(amountRaw),
+          potWeekId: weekId,
+          createdAt: new Date(tsSec * 1000),
+        });
+      } catch (err) {
+        // The unique tx-hash index is the cross-instance guard:
+        // a contribution another instance recorded first (via
+        // this sync or recordPotContribution) is already present
+        // and counts as synced. Any other insert failure aborts
+        // the run before the watermark can pass the row.
+        if (!/unique/i.test(err instanceof Error ? err.message : String(err))) {
+          return insertedAny;
+        }
+      }
+      knownTx.add(txHash);
+      insertedAny = true;
+    }
+    cursor = chunkEnd;
+    chunks += 1;
+    await writePotChainWatermark(db, cursor);
+  }
+  return insertedAny;
+}
+
+let potSyncInFlight: Promise<boolean> | null = null;
+let potSyncLastStartedAt = 0;
+
+// The getBoard-facing entry: at most one run per throttle window
+// per process, concurrent callers share the in-flight run, and no
+// failure ever reaches the board. Resolves true when the run
+// inserted rows.
+function syncPotContributionsFromChain(
+  db: PotDb,
+  contractAddress: string | null,
+  rows: CreditRow[],
+): Promise<boolean> {
+  if (!contractAddress) return Promise.resolve(false);
+  if (potSyncInFlight) return potSyncInFlight;
+  if (Date.now() - potSyncLastStartedAt < POT_SYNC_THROTTLE_MS) {
+    return Promise.resolve(false);
+  }
+  potSyncLastStartedAt = Date.now();
+  potSyncInFlight = runPotChainSync(db, contractAddress, rows)
+    .catch(() => false)
+    .finally(() => {
+      potSyncInFlight = null;
+    });
+  return potSyncInFlight;
 }
 const DUPLICATE_WINDOW_MS = 15 * 60 * 1000;
 const RATE_LIMIT_PER_HOUR = 20;
@@ -1185,13 +1548,25 @@ async function applyWebhookEvent(
 export const Actions = {
   getBoard: defineAction({
     description:
-      "Returns the shared NS Kindness Credits board: the newest credits for the public feed, the Social Credit Standings computed from every credit ever given, the most-thanked members of the last 7 days, the community 'kindness paid' totals — the real ETH and USDC tipped through the app, summed per asset from the recorded tip rows (never converted between assets), plus each person's own tipped totals in the standings, and the Weekly Kindness Pot leaders — the top 3 by credits received in the current calendar week (Monday 00:00 through Sunday 23:59, Asia/Almaty; tips received count the same as regular credits), ties broken by earliest received in that week, with the week's start/end instants and date-range label, plus the pot total and 50/30/20 prizes derived from WEEKLY_KINDNESS_POT_USDC. The pot competition starts at WEEKLY_KINDNESS_POT_START_MS (Monday, Dec 21, 2026, 00:00 Asia/Almaty): before that instant hasStarted is false and leaders is empty (credits before the start never count, including the Dec 14–20 week), and from that instant onward the calendar-week logic applies as described. The pot payload also carries the escrow fields: weekId (the current week's Monday 00:00 Asia/Almaty in unix seconds — the KindnessPot contract's weekId), escrowStartsAt (the escrow gate, Monday Dec 21, 2026 00:00 Asia/Almaty), contributions (this week's recorded on-chain pot contributions — kind 'pot' rows, which are excluded from the feed, standings, scores, and Kindness paid), and lastWeek (the previous calendar week once it was an escrow week: its top 3 by the same ranking plus its finalization record when the owner has finalized it on-chain, otherwise null), plus contractAddress (the KindnessPot escrow contract's address once the owner has deployed it and setPotContractAddress has verified and stored it, otherwise null). Starts empty — there is no sample data.",
+      "Returns the shared NS Kindness Credits board: the newest credits for the public feed, the Social Credit Standings computed from every credit ever given, the most-thanked members of the last 7 days, the community 'kindness paid' totals — the real ETH and USDC tipped through the app, summed per asset from the recorded tip rows (never converted between assets), plus each person's own tipped totals in the standings, and the Weekly Kindness Pot leaders — the top 3 by credits received in the current calendar week (Monday 00:00 through Sunday 23:59, Asia/Almaty; tips received count the same as regular credits), ties broken by earliest received in that week, with the week's start/end instants and date-range label, plus the pot total and 50/30/20 prizes derived from WEEKLY_KINDNESS_POT_USDC. The pot competition starts at WEEKLY_KINDNESS_POT_START_MS (Monday, Dec 21, 2026, 00:00 Asia/Almaty): before that instant hasStarted is false and leaders is empty (credits before the start never count, including the Dec 14–20 week), and from that instant onward the calendar-week logic applies as described. The pot payload also carries the escrow fields: weekId (the current week's Monday 00:00 Asia/Almaty in unix seconds — the KindnessPot contract's weekId), escrowStartsAt (the escrow gate, Monday Dec 21, 2026 00:00 Asia/Almaty), contributions (this week's recorded on-chain pot contributions — kind 'pot' rows, which are excluded from the feed, standings, scores, and Kindness paid; before the board is computed, the list is reconciled against the KindnessPot contract's Contributed events from a stored block watermark, so a contribution whose record call never landed still appears), and lastWeek (the previous calendar week once it was an escrow week: its top 3 by the same ranking plus its finalization record when the owner has finalized it on-chain, otherwise null), plus contractAddress (the KindnessPot escrow contract's address once the owner has deployed it and setPotContractAddress has verified and stored it, otherwise null). Starts empty — there is no sample data.",
     request: z.object({}),
     response: boardResponse,
     async handler(ctx): Promise<z.infer<typeof boardResponse>> {
       const db = ctx.db<typeof schema>();
-      const rows = await db.select().from(schema.credits).orderBy(desc(schema.credits.createdAt));
+      let rows = await db.select().from(schema.credits).orderBy(desc(schema.credits.createdAt));
       const potContractAddress = await readPotContractAddress(db);
+      // Reconcile the pot contributor list from the chain (see
+      // syncPotContributionsFromChain): inserts any on-chain
+      // contribution whose recordPotContribution call never
+      // landed. When it inserted, re-read so this very response
+      // already includes the rows, and let other clients refresh.
+      if (await syncPotContributionsFromChain(db, potContractAddress, rows)) {
+        rows = await db
+          .select()
+          .from(schema.credits)
+          .orderBy(desc(schema.credits.createdAt));
+        ctx.invalidateQueries();
+      }
       const now = Date.now();
       const weekStart = now - WEEK_MS;
       // The pot's calendar week (Mon 00:00 – Sun 23:59, Asia/Almaty),
