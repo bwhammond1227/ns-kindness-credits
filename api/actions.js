@@ -10,7 +10,9 @@ import fs from "node:fs";
 //
 //   POST /api/actions { action: "getBoard" | "searchUsers" |
 //                       "getRecipientWallets" | "giveCredit" |
-//                       "recordTip" | "backfillVerifiedTips", args: {...} }
+//                       "recordTip" | "backfillVerifiedTips" |
+//                       "recordPotContribution" | "markPotFinalized",
+//                       args: {...} }
 //
 // The board is shared: every credit lives in one server-side store, so
 // the feed, standings, scores, and "most thanked this week" are computed
@@ -69,6 +71,24 @@ import fs from "node:fs";
 //   from the server runtime, so receipt confirmation stays with the
 //   wallet provider, exactly as in the artifact build; the guards
 //   above are what the server itself enforces.
+//
+// Weekly Kindness Pot escrow (week 2 onward): from Monday Dec 28,
+// 2026 the pot lives in the KindnessPot escrow contract on Base
+// (contracts/KindnessPot.sol in this repo). Anyone can contribute
+// USDC to the current week's bucket on-chain; the app only RECORDS
+// contributions after the contributor's wallet has confirmed the
+// transaction, as kind "pot" rows in doc.credits (tx hash unique —
+// one row per transaction, same guard as tips). Pot rows are not
+// kindness credits: buildBoard excludes them from the feed,
+// standings, scores, Most Thanked, and Kindness paid, and returns
+// them separately as the week's contributor list. markPotFinalized
+// records a week's on-chain payout after the owner's finalize
+// transaction confirms: caller must be the pot owner (fid 3354673,
+// @bhammond — the contract's owner is his wallet), the week must
+// have ended and not already be finalized, and the winners +
+// amounts are stored in doc.potFinalizations so the card can show
+// "Paid out on-chain". Week 1 (Dec 21–27, 2026) is untouched by all
+// of this: Ben-funded, paid manually, exactly as announced.
 //
 // Notifications: notification tokens live in the same JSON doc
 // (doc.notificationTokens, keyed by fid). api/webhook.js receives the
@@ -256,6 +276,23 @@ const WEEKLY_KINDNESS_POT_START_MS = wallMidnightToUtcMs(
 );
 const WEEKLY_KINDNESS_POT_START_LABEL = "Monday, Dec 21";
 const WEEKLY_KINDNESS_POT_STARTS_LABEL = "Starts Monday, Dec 21";
+// Weekly Kindness Pot escrow start — from Monday, Dec 28, 2026
+// (00:00 Asia/Almaty = 2026-12-27T19:00:00.000Z) the pot is the
+// on-chain KindnessPot escrow: anyone can contribute USDC to the
+// current week's bucket and the owner finalizes each week on-chain.
+// Week 1 (Dec 21–27) stays Ben-funded and paid manually, exactly as
+// announced. Computed with the same Intl wall-midnight helper as the
+// pot start, so the two gates can never disagree about the calendar.
+const WEEKLY_KINDNESS_POT_ESCROW_START_MS = wallMidnightToUtcMs(
+  POT_TIME_ZONE,
+  2026,
+  12,
+  28
+);
+// The pot owner's Farcaster fid (@bhammond). The KindnessPot
+// contract's owner is his wallet (0x222f…3969, his verified Farcaster
+// wallet); markPotFinalized accepts calls only from this fid.
+const POT_OWNER_FID = 3354673;
 const DUPLICATE_WINDOW_MS = 15 * 60 * 1000;
 const RATE_LIMIT_PER_HOUR = 20;
 const PAIR_LIMIT_PER_DAY = 5;
@@ -280,7 +317,7 @@ function sanitizeEthAddresses(raw) {
 }
 
 function seed() {
-  return { credits: [], seq: 0, notificationTokens: {} };
+  return { credits: [], seq: 0, notificationTokens: {}, potFinalizations: [] };
 }
 
 // Older stored docs predate notifications — fill in any missing
@@ -292,6 +329,7 @@ function normalizeDoc(doc) {
   if (!doc.notificationTokens || typeof doc.notificationTokens !== "object") {
     doc.notificationTokens = {};
   }
+  if (!Array.isArray(doc.potFinalizations)) doc.potFinalizations = [];
   return doc;
 }
 
@@ -687,6 +725,18 @@ function buildBoard(doc) {
     potWeek.startMs,
     WEEKLY_KINDNESS_POT_START_MS
   );
+  // The previous calendar week, for the escrow finalize flow: the
+  // week that has just ended is the one containing the instant just
+  // before this week's Monday. It only becomes a finalizable escrow
+  // week when its own start is on/after the escrow start (week 1,
+  // Dec 21–27, was manual — it is never surfaced as lastWeek).
+  const prevPotWeek = calendarWeekRange(potWeek.startMs - 1);
+  const prevPotEffectiveStartMs = Math.max(
+    prevPotWeek.startMs,
+    WEEKLY_KINDNESS_POT_START_MS
+  );
+  const prevWeekIsEscrowWeek =
+    potHasStarted && prevPotWeek.startMs >= WEEKLY_KINDNESS_POT_ESCROW_START_MS;
 
   const people = new Map();
   // Pot standings for the calendar week only: how many credits each
@@ -694,12 +744,22 @@ function buildBoard(doc) {
   // tie-breaker (who was thanked first in the week ranks ahead).
   const potReceivedCount = new Map();
   const potEarliestReceived = new Map();
+  // The same pair of maps for the previous week (escrow finalize).
+  const prevPotReceivedCount = new Map();
+  const prevPotEarliestReceived = new Map();
+  // Recorded escrow contributions (kind "pot" rows) are not credits:
+  // collected here and returned separately, never aggregated.
+  const potContributionRows = [];
   // Tip totals in BigInt units, per giver and for the whole board.
   const tippedUnits = new Map();
   let communityEth = 0n;
   let communityUsdc = 0n;
   let tipCount = 0;
   for (const row of rows) {
+    if (row.kind === "pot") {
+      potContributionRows.push(row);
+      continue;
+    }
     const thisWeek = row.createdAt >= weekStart;
     const gKey = giverKey(row);
     const giver = personFrom(people, gKey, {
@@ -744,6 +804,13 @@ function buildBoard(doc) {
         potEarliestReceived.set(rKey, row.createdAt);
       }
     }
+    if (potHasStarted && row.createdAt >= prevPotEffectiveStartMs && row.createdAt <= prevPotWeek.endMs) {
+      prevPotReceivedCount.set(rKey, (prevPotReceivedCount.get(rKey) || 0) + 1);
+      const prevEarliest = prevPotEarliestReceived.get(rKey);
+      if (prevEarliest === undefined || row.createdAt < prevEarliest) {
+        prevPotEarliestReceived.set(rKey, row.createdAt);
+      }
+    }
   }
   for (const person of people.values()) {
     person.score = 1000 + person.received * 50 + person.given * 20;
@@ -771,38 +838,93 @@ function buildBoard(doc) {
   const potPrizesUsdc = WEEKLY_KINDNESS_POT_SPLIT.map(
     (share) => Math.round(WEEKLY_KINDNESS_POT_USDC * share * 100) / 100
   );
-  const potLeaders = Array.from(people.values())
-    .filter((p) => (potReceivedCount.get(p.key) || 0) > 0)
-    .sort((a, b) => {
-      const ca = potReceivedCount.get(a.key) || 0;
-      const cb = potReceivedCount.get(b.key) || 0;
-      if (cb !== ca) return cb - ca;
-      const ea = potEarliestReceived.has(a.key)
-        ? potEarliestReceived.get(a.key)
-        : Number.MAX_SAFE_INTEGER;
-      const eb = potEarliestReceived.has(b.key)
-        ? potEarliestReceived.get(b.key)
-        : Number.MAX_SAFE_INTEGER;
-      return ea - eb;
-    })
-    .slice(0, 3)
-    .map((p, idx) => ({
-      key: p.key,
-      fid: p.fid,
-      username: p.username,
-      displayName: p.displayName,
-      pfpUrl: p.pfpUrl,
-      receivedCount: potReceivedCount.get(p.key) || 0,
-      prizeUsdc: potPrizesUsdc[idx] || 0,
-      earliestReceivedAt: new Date(
-        potEarliestReceived.has(p.key)
-          ? potEarliestReceived.get(p.key)
-          : potWeek.startMs
-      ).toISOString()
+  // Top 3 by credits received in a pot week, ties broken by earliest
+  // received in that week. The same builder serves the current week
+  // and the previous (finalize) week.
+  const buildPotLeaders = (countMap, earliestMap, weekStartMs) =>
+    Array.from(people.values())
+      .filter((p) => (countMap.get(p.key) || 0) > 0)
+      .sort((a, b) => {
+        const ca = countMap.get(a.key) || 0;
+        const cb = countMap.get(b.key) || 0;
+        if (cb !== ca) return cb - ca;
+        const ea = earliestMap.has(a.key)
+          ? earliestMap.get(a.key)
+          : Number.MAX_SAFE_INTEGER;
+        const eb = earliestMap.has(b.key)
+          ? earliestMap.get(b.key)
+          : Number.MAX_SAFE_INTEGER;
+        return ea - eb;
+      })
+      .slice(0, 3)
+      .map((p, idx) => ({
+        key: p.key,
+        fid: p.fid,
+        username: p.username,
+        displayName: p.displayName,
+        pfpUrl: p.pfpUrl,
+        receivedCount: countMap.get(p.key) || 0,
+        prizeUsdc: potPrizesUsdc[idx] || 0,
+        earliestReceivedAt: new Date(
+          earliestMap.has(p.key) ? earliestMap.get(p.key) : weekStartMs
+        ).toISOString()
+      }));
+  const potLeaders = buildPotLeaders(potReceivedCount, potEarliestReceived, potWeek.startMs);
+
+  // This week's recorded escrow contributions (rows arrive
+  // newest-first from the sort above). Matched by the contract
+  // weekId stored on each pot row.
+  const potWeekIdSec = Math.floor(potWeek.startMs / 1000);
+  const potContributions = potContributionRows
+    .filter((row) => row.potWeekId === potWeekIdSec)
+    .map((row) => ({
+      id: row.id,
+      fid: row.giverFid !== undefined && row.giverFid !== null ? row.giverFid : 0,
+      username: row.giverUsername,
+      displayName: row.giverDisplayName,
+      pfpUrl: row.giverPfpUrl,
+      amountUsdc: row.tipAmount || "0",
+      txHash: row.txHash,
+      createdAt: new Date(row.createdAt).toISOString()
     }));
 
+  // The previous week, once it was an escrow week: its leaders (for
+  // the owner's finalize panel) and its finalization record when one
+  // exists (for the "Paid out on-chain" display).
+  let lastWeek = null;
+  if (prevWeekIsEscrowWeek) {
+    const prevWeekIdSec = Math.floor(prevPotWeek.startMs / 1000);
+    const fin = (doc.potFinalizations || []).find((f) => f.weekId === prevWeekIdSec) || null;
+    lastWeek = {
+      weekStart: new Date(prevPotWeek.startMs).toISOString(),
+      weekEnd: new Date(prevPotWeek.endMs).toISOString(),
+      weekLabel: prevPotWeek.label,
+      weekId: prevWeekIdSec,
+      leaders: buildPotLeaders(
+        prevPotReceivedCount,
+        prevPotEarliestReceived,
+        prevPotWeek.startMs
+      ),
+      finalized: fin
+        ? {
+            txHash: fin.txHash,
+            finalizedAt: new Date(fin.createdAt).toISOString(),
+            winners: (fin.winners || []).map((w) => ({
+              fid: w.fid,
+              username: typeof w.username === "string" ? w.username : null,
+              address: w.address,
+              amountUsdc: w.amountUsdc
+            }))
+          }
+        : null
+    };
+  }
+
+  // The public feed and the credit total never include pot
+  // contribution rows — a contribution is not a credit.
+  const feedRows = rows.filter((row) => row.kind !== "pot");
   return {
-    credits: rows.slice(0, 60).map((row) => ({
+    credits: feedRows.slice(0, 60).map((row) => ({
       id: row.id,
       kind: row.kind,
       giverFid: row.giverFid !== undefined ? row.giverFid : null,
@@ -824,7 +946,7 @@ function buildBoard(doc) {
     })),
     standings: standings.slice(0, 25),
     mostThankedThisWeek,
-    totalCredits: rows.length,
+    totalCredits: feedRows.length,
     kindnessPaid: {
       tipCount,
       ethTotal: formatTipUnits(communityEth),
@@ -836,10 +958,14 @@ function buildBoard(doc) {
       weekStart: new Date(potWeek.startMs).toISOString(),
       weekEnd: new Date(potWeek.endMs).toISOString(),
       weekLabel: potWeek.label,
+      weekId: potWeekIdSec,
       hasStarted: potHasStarted,
       startsAt: new Date(WEEKLY_KINDNESS_POT_START_MS).toISOString(),
       startLabel: WEEKLY_KINDNESS_POT_START_LABEL,
-      leaders: potHasStarted ? potLeaders : []
+      escrowStartsAt: new Date(WEEKLY_KINDNESS_POT_ESCROW_START_MS).toISOString(),
+      leaders: potHasStarted ? potLeaders : [],
+      contributions: potContributions,
+      lastWeek
     }
   };
 }
@@ -890,7 +1016,8 @@ const CATEGORY_LABELS = {
   // was written.
   shift: "Covered a shift",
   ontime: "On time",
-  tip: "On-chain tip"
+  tip: "On-chain tip",
+  pot: "Pot contribution"
 };
 
 // The notification body names the giver and the category, with the
@@ -1095,6 +1222,7 @@ async function giveCredit(args) {
     tipToken: null,
     tipAmount: null,
     tipAddress: null,
+    potWeekId: null,
     idempotencyKey,
     createdAt: now
   };
@@ -1180,6 +1308,7 @@ async function recordTip(args) {
     tipToken: args.token,
     tipAmount: amount,
     tipAddress: toAddress,
+    potWeekId: null,
     idempotencyKey: null,
     createdAt: Date.now()
   };
@@ -1271,6 +1400,7 @@ async function backfillVerifiedTips() {
       tipToken: entry.token,
       tipAmount: entry.amount,
       tipAddress: entry.toAddress,
+      potWeekId: null,
       idempotencyKey: null,
       createdAt: Date.parse(entry.createdAt)
     };
@@ -1281,6 +1411,163 @@ async function backfillVerifiedTips() {
   }
   if (inserted > 0) await saveDoc(doc);
   return { inserted, alreadyPresent, creditIds };
+}
+
+// ---------- pot escrow (record + finalize) ----------
+// Records one confirmed on-chain contribution to the KindnessPot
+// escrow as a kind "pot" row, after the contributor's wallet has
+// seen a successful receipt. Mirrors the artifact's
+// recordPotContribution 1:1: verified-token identity only, the
+// weekId must be the current calendar week's Monday (unix seconds)
+// and the escrow must have started, a finalized week rejects, and
+// the tx hash is unique — one row per transaction.
+async function recordPotContribution(args) {
+  const txHash = typeof args.txHash === "string" ? args.txHash : "";
+  if (!/^0x[0-9a-fA-F]{64}$/.test(txHash)) {
+    throw new Error("That transaction hash doesn't look right.");
+  }
+  const amount = typeof args.amount === "string" ? args.amount.trim() : "";
+  if (!/^\d+(\.\d+)?$/.test(amount) || amount.length > 16) {
+    throw new Error("That contribution amount doesn't look right.");
+  }
+  const weekId = args.weekId;
+  if (!Number.isInteger(weekId) || weekId <= 0) {
+    throw new Error("That week doesn't look right.");
+  }
+
+  const caller = await resolveCaller(args.auth);
+  const doc = await loadDoc();
+  normalizeDoc(doc);
+
+  const byHash = doc.credits.find(
+    (row) => row.txHash !== null && row.txHash !== undefined &&
+      row.txHash.toLowerCase() === txHash.toLowerCase()
+  );
+  if (byHash) return { creditId: byHash.id, duplicate: true };
+
+  const now = Date.now();
+  if (now < WEEKLY_KINDNESS_POT_ESCROW_START_MS) {
+    throw new Error(
+      "The on-chain pot opens Monday, Dec 28 — contributions aren't being recorded yet."
+    );
+  }
+  const currentWeekId = Math.floor(calendarWeekRange(now).startMs / 1000);
+  if (weekId !== currentWeekId) {
+    throw new Error(
+      "That contribution is for a different week — reopen the app so it records against the current week's pot."
+    );
+  }
+  const fin = (doc.potFinalizations || []).find((f) => f.weekId === weekId);
+  if (fin) {
+    throw new Error("This week's pot has already been finalized — contributions are closed.");
+  }
+
+  const row = {
+    id: ++doc.seq,
+    kind: "pot",
+    giverFid: caller.fid,
+    giverUsername: caller.username,
+    giverDisplayName: caller.displayName,
+    giverPfpUrl: caller.pfpUrl,
+    giverVerified: true,
+    // A contribution is to the pot, not to a person: the contributor
+    // fills the recipient snapshot too. buildBoard excludes kind
+    // "pot" rows from every person aggregate, so this never scores.
+    recipientFid: caller.fid,
+    recipientUsername: caller.username,
+    recipientDisplayName: caller.displayName,
+    recipientPfpUrl: caller.pfpUrl,
+    category: "pot",
+    note: "",
+    txHash: txHash.toLowerCase(),
+    tipToken: "USDC",
+    tipAmount: amount,
+    tipAddress: null,
+    potWeekId: weekId,
+    idempotencyKey: null,
+    createdAt: now
+  };
+  doc.credits.push(row);
+  await saveDoc(doc);
+  return { creditId: row.id, duplicate: false };
+}
+
+// Marks one pot week as finalized on-chain, after the owner's
+// KindnessPot finalize transaction has confirmed. Mirrors the
+// artifact's markPotFinalized 1:1: only the pot owner (fid
+// 3354673, from the verified token), an escrow week that has fully
+// ended and is not already finalized, winners + amounts stored
+// verbatim (usernames resolved server-side from the fids).
+async function markPotFinalized(args) {
+  const weekId = args.weekId;
+  if (!Number.isInteger(weekId) || weekId <= 0) {
+    throw new Error("That week doesn't look right.");
+  }
+  const txHash = typeof args.txHash === "string" ? args.txHash : "";
+  if (!/^0x[0-9a-fA-F]{64}$/.test(txHash)) {
+    throw new Error("That transaction hash doesn't look right.");
+  }
+  if (!Array.isArray(args.winners) || args.winners.length < 1 || args.winners.length > 3) {
+    throw new Error("A payout needs 1 to 3 winners.");
+  }
+  for (const w of args.winners) {
+    if (!w || !Number.isInteger(w.fid) || w.fid <= 0) {
+      throw new Error("That winner doesn't look right.");
+    }
+    if (typeof w.address !== "string" || !/^0x[0-9a-fA-F]{40}$/.test(w.address)) {
+      throw new Error("That wallet address doesn't look right.");
+    }
+    const amt = typeof w.amountUsdc === "string" ? w.amountUsdc.trim() : "";
+    if (!/^\d+(\.\d+)?$/.test(amt) || amt.length > 16) {
+      throw new Error("That payout amount doesn't look right.");
+    }
+  }
+
+  const caller = await resolveCaller(args.auth);
+  if (caller.fid !== POT_OWNER_FID) {
+    throw new Error("Only the pot owner can finalize a week.");
+  }
+  const doc = await loadDoc();
+  normalizeDoc(doc);
+
+  const weekStartMs = weekId * 1000;
+  if (weekStartMs < WEEKLY_KINDNESS_POT_ESCROW_START_MS) {
+    throw new Error("That week predates the on-chain pot — it was paid manually.");
+  }
+  if (calendarWeekRange(weekStartMs + 1).startMs !== weekStartMs) {
+    throw new Error("That week doesn't line up with a pot week.");
+  }
+  if (Date.now() < weekStartMs + WEEK_MS) {
+    throw new Error("That week hasn't ended yet — finalize it after Sunday night.");
+  }
+
+  const existingFin = (doc.potFinalizations || []).find((f) => f.weekId === weekId);
+  if (existingFin) {
+    if (String(existingFin.txHash).toLowerCase() === txHash.toLowerCase()) {
+      return { ok: true, duplicate: true };
+    }
+    throw new Error("That week has already been finalized on-chain.");
+  }
+
+  const winners = [];
+  for (const winner of args.winners) {
+    const profile = await resolveProfile(winner.fid);
+    winners.push({
+      fid: winner.fid,
+      username: profile ? profile.username : null,
+      address: winner.address,
+      amountUsdc: winner.amountUsdc.trim()
+    });
+  }
+
+  doc.potFinalizations.push({
+    weekId,
+    txHash: txHash.toLowerCase(),
+    winners,
+    createdAt: Date.now()
+  });
+  await saveDoc(doc);
+  return { ok: true, duplicate: false };
 }
 
 // ---------- handler ----------
@@ -1316,6 +1603,12 @@ export default async (req, res) => {
     }
     if (action === "backfillVerifiedTips") {
       return res.status(200).json(await backfillVerifiedTips());
+    }
+    if (action === "recordPotContribution") {
+      return res.status(200).json(await recordPotContribution(args));
+    }
+    if (action === "markPotFinalized") {
+      return res.status(200).json(await markPotFinalized(args));
     }
     return res.status(400).json({ error: "Unknown action." });
   } catch (e) {
