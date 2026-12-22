@@ -325,19 +325,26 @@ const POT_OWNER_FID = 3354673;
 // from the app afterwards.
 const POT_CONTRACT_ADDRESS_KEY = "pot_contract_address";
 const POT_CONTRACT_TX_HASH_KEY = "pot_contract_tx_hash";
-// Public Base RPC — used server-side for the pot escrow's chain
-// reads: verifying a KindnessPot deployment receipt before its
-// address is stored (setPotContractAddress) and scanning the
-// contract's Contributed events for the contributor-list chain
-// sync (syncPotContributionsFromChain). Everything else on-chain
-// stays with the client's wallet provider, as before.
+// Public Base RPC — used server-side for the pot escrow's plain
+// chain reads: verifying a KindnessPot deployment receipt before
+// its address is stored (setPotContractAddress), plus the
+// contributor sync's block-number and block-timestamp reads. The
+// sync's eth_getLogs scans use their own multi-endpoint fetcher
+// (fetchPotContributionLogs below): the public endpoints ration
+// eth_getLogs far harder than these plain reads. Everything else
+// on-chain stays with the client's wallet provider, as before.
 const BASE_RPC_URL = "https://mainnet.base.org";
 
-async function baseRpc(method: string, params: unknown[]): Promise<unknown> {
+async function baseRpcTo(
+  url: string,
+  method: string,
+  params: unknown[],
+  timeoutMs: number,
+): Promise<unknown> {
   const ctrl = new AbortController();
-  const timer = setTimeout(() => ctrl.abort(), 5000);
+  const timer = setTimeout(() => ctrl.abort(), timeoutMs);
   try {
-    const res = await fetch(BASE_RPC_URL, {
+    const res = await fetch(url, {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }),
@@ -353,6 +360,10 @@ async function baseRpc(method: string, params: unknown[]): Promise<unknown> {
   } finally {
     clearTimeout(timer);
   }
+}
+
+async function baseRpc(method: string, params: unknown[]): Promise<unknown> {
+  return baseRpcTo(BASE_RPC_URL, method, params, 5000);
 }
 
 // The stored KindnessPot contract address, or null before the
@@ -382,11 +393,12 @@ async function readPotContractAddress(
 //   the same one-row-per-transaction guard recordPotContribution
 //   enforces (backed by the credits_tx_hash_unique index), so
 //   concurrent or repeated runs can never double-insert.
-// - Gentle: 2,000-block chunks (inside the public RPC's range
-//   limits), a per-run chunk cap, a 2-block confirmation lag (a
-//   log a reorg later removes is never recorded; `removed` logs
-//   are skipped too), and a per-process throttle + in-flight
-//   dedupe so a busy board doesn't hammer the RPC.
+// - Gentle: 2,000-block chunks fetched through a multi-endpoint
+//   log rotation (see fetchPotContributionLogs), a per-run chunk
+//   cap, a 2-block confirmation lag (a log a reorg later removes
+//   is never recorded; `removed` logs are skipped too), and a
+//   per-process throttle + in-flight dedupe so a busy board
+//   doesn't hammer the RPC endpoints.
 // - Failure-swallowing: any RPC or store error aborts the run
 //   silently with the watermark wherever the last fully scanned
 //   chunk left it — the board must never break because Base is
@@ -419,6 +431,118 @@ const POT_SYNC_THROTTLE_MS = 20_000;
 // below is rebuilt on its TTL).
 const POT_SYNC_MAX_PROFILE_LOOKUPS = 20;
 const POT_ADDRESS_BOOK_TTL_MS = 10 * 60 * 1000;
+
+// ---------- resilient log fetching for the chain sync ----------
+//
+// eth_getLogs is the one call the public Base endpoints ration
+// hard: mainnet.base.org answers it with -32011 "request limit
+// reached" while plain eth_call / receipt / block reads on the
+// same endpoint still succeed — so the sync's original
+// single-endpoint scan silently starved in production (every run
+// errored, the error was swallowed by design, and the watermark
+// never moved). fetchPotContributionLogs therefore walks a list
+// of public endpoints until one answers, and remembers the last
+// endpoint that did so steady state costs one call per chunk.
+// Most free endpoints also cap the getLogs block range (50–100
+// blocks) far below the sync's 2,000-block chunks, so when every
+// endpoint refuses a range the fetcher splits it in half and
+// retries, down to a floor: a chunk still counts as scanned only
+// when every sub-range has been answered by some endpoint, and
+// any unanswered remainder aborts the fetch — and with it the
+// sync run — with the watermark unmoved.
+// Endpoint list verified live on Dec 22, 2026 against Ben's real
+// Contributed event: tenderly and publicnode served the full
+// 2,000-block chunk; drpc (≤100-block ranges), 1rpc and nodies
+// (≤50) answered smaller ranges and stay reachable through
+// splitting. Dropped after testing: llamarpc (dead), meowrpc
+// (no eth_getLogs), blastapi (10-block cap), blockpi / zan /
+// onfinality (API key or origin auth required).
+const POT_LOG_RPC_URLS = [
+  "https://mainnet.base.org",
+  "https://base.gateway.tenderly.co",
+  "https://base-rpc.publicnode.com",
+  "https://base.drpc.org",
+  "https://1rpc.io/base",
+  "https://base-pokt.nodies.app",
+];
+const POT_LOG_MIN_RANGE_BLOCKS = 50;
+const POT_LOG_MAX_CALLS = 24;
+const POT_LOG_TIMEOUT_MS = 6000;
+let potLogRpcPreferred = 0;
+
+type PotLog = Record<string, unknown>;
+
+// One rotation pass over the endpoint list for a single range,
+// starting at the last endpoint that answered. Resolves the logs
+// array, or null when every endpoint refused or errored (rate
+// limit, range cap, transport failure, or a non-array result —
+// an empty-but-successful answer IS an array and counts).
+async function tryPotLogsOnce(
+  contractAddress: string,
+  fromBlock: number,
+  toBlock: number,
+  budget: { calls: number },
+): Promise<PotLog[] | null> {
+  for (let i = 0; i < POT_LOG_RPC_URLS.length; i += 1) {
+    if (budget.calls <= 0) return null;
+    budget.calls -= 1;
+    const idx = (potLogRpcPreferred + i) % POT_LOG_RPC_URLS.length;
+    try {
+      const result = await baseRpcTo(
+        POT_LOG_RPC_URLS[idx] as string,
+        "eth_getLogs",
+        [
+          {
+            address: contractAddress,
+            fromBlock: `0x${fromBlock.toString(16)}`,
+            toBlock: `0x${toBlock.toString(16)}`,
+            topics: [POT_CONTRIBUTED_EVENT_TOPIC],
+          },
+        ],
+        POT_LOG_TIMEOUT_MS,
+      );
+      if (Array.isArray(result)) {
+        potLogRpcPreferred = idx;
+        return result as PotLog[];
+      }
+    } catch {
+      // Refused or unreachable — try the next endpoint.
+    }
+  }
+  return null;
+}
+
+async function fetchPotLogsRange(
+  contractAddress: string,
+  fromBlock: number,
+  toBlock: number,
+  budget: { calls: number },
+): Promise<PotLog[]> {
+  const direct = await tryPotLogsOnce(contractAddress, fromBlock, toBlock, budget);
+  if (direct) return direct;
+  const span = toBlock - fromBlock;
+  if (span <= POT_LOG_MIN_RANGE_BLOCKS || budget.calls <= 0) {
+    throw new Error("No public Base endpoint would serve the pot log scan.");
+  }
+  const mid = fromBlock + Math.floor(span / 2);
+  const left = await fetchPotLogsRange(contractAddress, fromBlock, mid, budget);
+  const right = await fetchPotLogsRange(contractAddress, mid + 1, toBlock, budget);
+  return [...left, ...right];
+}
+
+// Every Contributed log for one sync chunk, from whichever
+// public endpoint (or endpoints, after splitting) would answer.
+// Throws when any part of the range went unanswered — the
+// caller treats that as "chunk not scanned".
+async function fetchPotContributionLogs(
+  contractAddress: string,
+  fromBlock: number,
+  toBlock: number,
+): Promise<PotLog[]> {
+  return fetchPotLogsRange(contractAddress, fromBlock, toBlock, {
+    calls: POT_LOG_MAX_CALLS,
+  });
+}
 
 type PotDb = ReturnType<Ctx["db"]>;
 
@@ -597,15 +721,11 @@ async function runPotChainSync(
   let chunks = 0;
   while (cursor < target && chunks < POT_SYNC_MAX_CHUNKS) {
     const chunkEnd = Math.min(cursor + POT_SYNC_CHUNK_BLOCKS, target);
-    const logs = (await baseRpc("eth_getLogs", [
-      {
-        address: contractAddress,
-        fromBlock: `0x${(cursor + 1).toString(16)}`,
-        toBlock: `0x${chunkEnd.toString(16)}`,
-        topics: [POT_CONTRIBUTED_EVENT_TOPIC],
-      },
-    ])) as Array<Record<string, unknown>> | null;
-    if (!Array.isArray(logs)) return insertedAny;
+    const logs = await fetchPotContributionLogs(
+      contractAddress,
+      cursor + 1,
+      chunkEnd,
+    );
     for (const log of logs) {
       if (log.removed === true) continue;
       const topics = Array.isArray(log.topics) ? log.topics : [];
