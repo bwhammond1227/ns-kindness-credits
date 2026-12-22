@@ -4,14 +4,16 @@
 // actions by @hatch/space-sdk. The Vercel port keeps the exact same call
 // surface — api.getBoard({}), api.searchUsers({ query }),
 // api.getRecipientWallets({ fid }), api.giveCredit({...}),
-// api.recordTip({...}), api.backfillVerifiedTips({}) — implemented as a POST to /api/actions with
+// api.recordTip({...}), api.backfillVerifiedTips({}),
+// api.recordPotContribution({...}), api.markPotFinalized({...}) —
+// implemented as a POST to /api/actions with
 // { action, args }. Response shapes are identical to the artifact's
 // server actions (see server/src/actions.ts, the canonical TypeScript
 // source this port mirrors).
 
 export interface Credit {
   id: number;
-  kind: "credit" | "tip";
+  kind: "credit" | "tip" | "pot";
   giverFid: number | null;
   giverUsername: string | null;
   giverDisplayName: string | null;
@@ -78,26 +80,67 @@ export interface Board {
   // 00:00 Asia/Almaty) hasStarted is false, startsAt / startLabel
   // name that start, weekStart / weekEnd / weekLabel describe
   // the first pot week (Dec 21–27), and leaders is empty.
+  // Escrow fields (week 2 onward): weekId is the current pot week's
+  // Monday 00:00 Asia/Almaty in unix SECONDS (the KindnessPot
+  // contract's weekId); escrowStartsAt is the week-2 gate instant
+  // (Monday, Dec 28, 2026, 00:00 Asia/Almaty); contributions are
+  // this week's recorded on-chain pot contributions (kind "pot"
+  // rows — excluded from the feed, standings, scores, and Kindness
+  // paid); lastWeek is the previous calendar week once it was an
+  // escrow week — its top 3 by the same ranking plus its
+  // finalization record when the owner has finalized it on-chain —
+  // and null before the first escrow week has ended.
   kindnessPot: {
     totalUsdc: number;
     prizesUsdc: number[];
     weekStart: string;
     weekEnd: string;
     weekLabel: string;
+    weekId: number;
     hasStarted: boolean;
     startsAt: string;
     startLabel: string;
-    leaders: {
-      key: string;
-      fid: number | null;
+    escrowStartsAt: string;
+    leaders: PotLeader[];
+    contributions: {
+      id: number;
+      fid: number;
       username: string | null;
       displayName: string | null;
       pfpUrl: string | null;
-      receivedCount: number;
-      prizeUsdc: number;
-      earliestReceivedAt: string;
+      amountUsdc: string;
+      txHash: string | null;
+      createdAt: string;
     }[];
+    lastWeek: {
+      weekStart: string;
+      weekEnd: string;
+      weekLabel: string;
+      weekId: number;
+      leaders: PotLeader[];
+      finalized: {
+        txHash: string;
+        finalizedAt: string;
+        winners: {
+          fid: number;
+          username: string | null;
+          address: string;
+          amountUsdc: string;
+        }[];
+      } | null;
+    } | null;
   };
+}
+
+export interface PotLeader {
+  key: string;
+  fid: number | null;
+  username: string | null;
+  displayName: string | null;
+  pfpUrl: string | null;
+  receivedCount: number;
+  prizeUsdc: number;
+  earliestReceivedAt: string;
 }
 
 export interface SearchUserResult {
@@ -172,4 +215,21 @@ export const api = {
   // the call is idempotent (keyed by tx hash).
   backfillVerifiedTips: (_args: Record<string, never>) =>
     call<BackfillResult>("backfillVerifiedTips", {}),
+  // Records one confirmed on-chain contribution to the KindnessPot
+  // escrow as a kind "pot" row (one row per tx hash). Contributions
+  // never count as kindness credits.
+  recordPotContribution: (args: {
+    auth: { token: string };
+    txHash: string;
+    amount: string;
+    weekId: number;
+  }) => call<WriteResult>("recordPotContribution", args),
+  // Marks a pot week finalized on-chain (owner only, fid 3354673 —
+  // enforced server-side from the verified token).
+  markPotFinalized: (args: {
+    auth: { token: string };
+    weekId: number;
+    txHash: string;
+    winners: { fid: number; address: string; amountUsdc: string }[];
+  }) => call<{ ok: true; duplicate: boolean }>("markPotFinalized", args),
 };

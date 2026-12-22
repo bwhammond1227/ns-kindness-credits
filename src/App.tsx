@@ -390,6 +390,113 @@ async function watchReceipt(
   return "timeout";
 }
 
+// ---------- Weekly Kindness Pot escrow (Base) ----------
+//
+// From week 2 (Monday, Dec 28, 2026) the Weekly Kindness Pot lives in
+// the KindnessPot escrow contract on Base (contracts/KindnessPot.sol
+// in this app's source): anyone can contribute USDC to the current
+// week's bucket, and the owner finalizes each week on-chain — the
+// contract splits the whole bucket 50/30/20 among the week's top 3
+// in a single transaction.
+//
+// KINDNESS_POT_CONTRACT_ADDRESS is the ONE place the deployed
+// contract's address goes. It stays EMPTY until Ben deploys
+// KindnessPot from his wallet and pastes the address here. While it
+// is empty — and before the escrow start the server reports — none
+// of the escrow UI renders and the pot card behaves exactly as it
+// did for week 1 (Ben-funded, paid manually).
+export const KINDNESS_POT_CONTRACT_ADDRESS = "";
+// The contract's owner: Ben's verified Farcaster wallet, the address
+// he deploys from. The finalize flow warns plainly when the connected
+// wallet is a different one (the contract would reject the payout).
+const KINDNESS_POT_OWNER_ADDRESS = "0x222f5f135B88226cdA77D0d7f44854b948133969";
+// Function selectors from the compiled KindnessPot / USDC ABIs
+// (contracts/KindnessPot.json — methodIdentifiers).
+const POT_BALANCE_SELECTOR = "0xc979bf4e"; // potBalance(uint256)
+const POT_CONTRIBUTE_SELECTOR = "0x8c590917"; // contribute(uint256,uint256)
+const POT_FINALIZE_SELECTOR = "0xd861e760"; // finalize(uint256,address[])
+const USDC_APPROVE_SELECTOR = "0x095ea7b3"; // approve(address,uint256)
+const USDC_ALLOWANCE_SELECTOR = "0xdd62ed3e"; // allowance(address,address)
+// Public Base RPC for reads only — the pot total is read with a
+// plain eth_call, no wallet needed. (Writes always go through the
+// user's own wallet provider, like tips.)
+const BASE_RPC_URL = "https://mainnet.base.org";
+
+async function baseRpcCall(method: string, params: unknown[]): Promise<unknown> {
+  const res = await fetch(BASE_RPC_URL, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }),
+  });
+  if (!res.ok) throw new Error(`Base RPC answered ${res.status}`);
+  const data = (await res.json()) as {
+    result?: unknown;
+    error?: { message?: string };
+  };
+  if (data.error) throw new Error(data.error.message ?? "Base RPC error");
+  return data.result;
+}
+
+// The contract's USDC balance for one weekId (6-decimal units).
+async function readPotBalance(weekIdSec: number): Promise<bigint> {
+  const result = await baseRpcCall("eth_call", [
+    {
+      to: KINDNESS_POT_CONTRACT_ADDRESS,
+      data: `${POT_BALANCE_SELECTOR}${pad64(weekIdSec.toString(16))}`,
+    },
+    "latest",
+  ]);
+  if (typeof result !== "string" || result === "0x") {
+    throw new Error("Base RPC returned no pot balance");
+  }
+  return BigInt(result);
+}
+
+// How much USDC the pot contract may already pull from this wallet.
+async function readUsdcAllowance(owner: string): Promise<bigint> {
+  const result = await baseRpcCall("eth_call", [
+    {
+      to: USDC_BASE,
+      data: `${USDC_ALLOWANCE_SELECTOR}${pad64(owner.toLowerCase().replace(/^0x/, ""))}${pad64(KINDNESS_POT_CONTRACT_ADDRESS.toLowerCase().replace(/^0x/, ""))}`,
+    },
+    "latest",
+  ]);
+  if (typeof result !== "string" || result === "0x") {
+    throw new Error("Base RPC returned no allowance");
+  }
+  return BigInt(result);
+}
+
+// The contract's split, mirrored so the finalize panel can show the
+// exact amounts before the transaction is sent: 50/30/20 by weight,
+// renormalized over the winners present (2 winners split 50:30, 1
+// takes all), rounding remainder to the first winner.
+function splitPotUnits(total: bigint, winnerCount: number): bigint[] {
+  const weights = [50n, 30n, 20n];
+  const count = Math.max(1, Math.min(3, winnerCount));
+  let weightSum = 0n;
+  for (let i = 0; i < count; i++) weightSum += weights[i]!;
+  const amounts: bigint[] = new Array<bigint>(count).fill(0n);
+  let rest = 0n;
+  for (let i = 1; i < count; i++) {
+    amounts[i] = (total * weights[i]!) / weightSum;
+    rest += amounts[i]!;
+  }
+  amounts[0] = total - rest;
+  return amounts;
+}
+
+function encodeFinalizeCalldata(weekIdSec: number, addresses: string[]): string {
+  const head =
+    pad64(weekIdSec.toString(16)) +
+    pad64("40") + // offset of the dynamic address[] argument
+    pad64(addresses.length.toString(16));
+  const tail = addresses
+    .map((a) => pad64(a.toLowerCase().replace(/^0x/, "")))
+    .join("");
+  return `${POT_FINALIZE_SELECTOR}${head}${tail}`;
+}
+
 // ---------- pending (confirmed-but-unrecorded) tip persistence ----------
 
 type PendingTip = {
@@ -425,6 +532,37 @@ function loadStoredPendingTip(): PendingTip | null {
       recipientFid: parsed.recipientFid,
       recipientName: parsed.recipientName,
     };
+  } catch {
+    return null;
+  }
+}
+
+// ---------- pending (confirmed-but-unrecorded) pot contribution ----------
+//
+// Same recovery pattern as the pending tip: a contribution that
+// confirmed on Base but whose recordPotContribution call never
+// landed is kept in localStorage until it is recorded or discarded,
+// so closing the app can't lose it. The server's one-row-per-tx-hash
+// guard makes recording it twice a no-op.
+
+type PendingPot = {
+  txHash: string;
+  amount: string;
+  weekId: number;
+};
+
+const PENDING_POT_STORAGE_KEY = "kc-pending-pot-record";
+
+function loadStoredPendingPot(): PendingPot | null {
+  try {
+    const raw = localStorage.getItem(PENDING_POT_STORAGE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<PendingPot> | null;
+    if (!parsed || typeof parsed !== "object") return null;
+    if (typeof parsed.txHash !== "string" || !/^0x[0-9a-fA-F]{64}$/.test(parsed.txHash)) return null;
+    if (typeof parsed.amount !== "string" || !/^\d+(\.\d+)?$/.test(parsed.amount)) return null;
+    if (typeof parsed.weekId !== "number" || !Number.isInteger(parsed.weekId) || parsed.weekId <= 0) return null;
+    return { txHash: parsed.txHash, amount: parsed.amount, weekId: parsed.weekId };
   } catch {
     return null;
   }
@@ -971,6 +1109,624 @@ export function App() {
     );
   }
 
+  // ----- Weekly Kindness Pot escrow (contribute + finalize) -----
+  // All of this renders only in escrow mode (contract address set +
+  // on/after the Dec 28, 2026 start the server reports). The flows
+  // reuse the tip flow's wallet plumbing — the same balances-up-front
+  // pre-checks, the same 30-second slow-wait with cancel, and the
+  // wallet's own error messages — with their own state, so the tip
+  // flow is never disturbed.
+  const [potPreset, setPotPreset] = useState("1");
+  const [potCustom, setPotCustom] = useState("");
+  const potPresets = ["1", "2", "5"];
+  const activePotPreset = potPresets.includes(potPreset) ? potPreset : "1";
+  const potAmount = potCustom.trim() || activePotPreset;
+  const [potStatus, setPotStatus] = useState<{ msg: ReactNode; isErr: boolean } | null>(null);
+  const [potBusy, setPotBusy] = useState(false);
+  const [potSlow, setPotSlow] = useState(false);
+  const [potRecording, setPotRecording] = useState(false);
+  const [pendingPot, setPendingPot] = useState<PendingPot | null>(() => loadStoredPendingPot());
+  const [finStatus, setFinStatus] = useState<{ msg: ReactNode; isErr: boolean } | null>(null);
+  const [finBusy, setFinBusy] = useState(false);
+  const [finSlow, setFinSlow] = useState(false);
+  const [finPlan, setFinPlan] = useState<{
+    weekId: number;
+    weekLabel: string;
+    total: string;
+    winners: { fid: number; name: string; username: string | null; address: string; amount: string }[];
+  } | null>(null);
+  const potAttemptRef = useRef(0);
+  const potCancelledRef = useRef<Set<number>>(new Set());
+  const potSlowTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  function sayPot(msg: ReactNode, isErr = false) {
+    setPotStatus({ msg, isErr });
+  }
+  function sayFin(msg: ReactNode, isErr = false) {
+    setFinStatus({ msg, isErr });
+  }
+
+  useEffect(() => {
+    try {
+      if (pendingPot) {
+        localStorage.setItem(PENDING_POT_STORAGE_KEY, JSON.stringify(pendingPot));
+      } else {
+        localStorage.removeItem(PENDING_POT_STORAGE_KEY);
+      }
+    } catch {
+      // private mode etc. — the in-session state still works
+    }
+  }, [pendingPot]);
+
+  // A pending contribution restored from localStorage: say so once,
+  // so the "Record the contribution" button in the pot card is
+  // expected rather than a surprise.
+  const pendingPotRestoredRef = useRef(false);
+  useEffect(() => {
+    if (pendingPotRestoredRef.current) return;
+    pendingPotRestoredRef.current = true;
+    if (pendingPot) {
+      sayPot(
+        <>
+          Welcome back — a contribution of {pendingPot.amount} USDC confirmed on Base but was
+          never recorded. Tap “Record the contribution” below to list it on the pot, or discard
+          it.{" "}
+          <a
+            href={`https://basescan.org/tx/${pendingPot.txHash}`}
+            target="_blank"
+            rel="noopener noreferrer"
+            className="underline font-bold"
+          >
+            View on Basescan
+          </a>
+        </>,
+      );
+    }
+    // Only the mount-time restore matters here.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  // Connects a wallet for a pot flow, reporting through that flow's
+  // own status line. Shares the tip flow's connected-account state —
+  // it is the same wallet either way.
+  async function connectPotWallet(
+    say: (msg: ReactNode, isErr?: boolean) => void,
+  ): Promise<{ provider: EthProvider; account: string } | null> {
+    const provider = await getEthereumProvider();
+    if (!provider) {
+      say(
+        "No wallet found. Open this app inside Farcaster to use your Farcaster wallet, or open it in a browser with a wallet like MetaMask, Coinbase Wallet, or Rabby.",
+        true,
+      );
+      return null;
+    }
+    try {
+      const accounts = (await provider.request({ method: "eth_requestAccounts" })) as string[];
+      const account = accounts?.[0];
+      if (!account) {
+        say("Your wallet didn't share an account, so nothing can be sent.", true);
+        return null;
+      }
+      setWalletAccount(account);
+      void refreshBalances(provider, account);
+      return { provider, account };
+    } catch (e) {
+      const walletMsg = walletErrorMessage(e);
+      say(
+        walletMsg
+          ? `Wallet connection didn't go through — ${walletMsg}`
+          : "Wallet connection was declined — nothing was sent.",
+        true,
+      );
+      return null;
+    }
+  }
+
+  // Sends one wallet transaction for a pot flow with the tip flow's
+  // no-infinite-wait contract: after ~30s unanswered, the status line
+  // switches to the "still waiting" message (via `say`) and the
+  // caller's Cancel button (driven by `setSlow`) appears. Cancelling
+  // only resets the visible state — this request keeps listening, and
+  // when the hash arrives the flow continues on its own.
+  async function runPotTx(
+    provider: EthProvider,
+    tx: Record<string, unknown>,
+    say: (msg: ReactNode, isErr?: boolean) => void,
+    setSlow: (v: boolean) => void,
+  ): Promise<string> {
+    const attemptId = ++potAttemptRef.current;
+    setSlow(false);
+    const request = provider.request({
+      method: "eth_sendTransaction",
+      params: [tx],
+    }) as Promise<string>;
+    potSlowTimerRef.current = setTimeout(() => {
+      if (potAttemptRef.current !== attemptId) return;
+      if (potCancelledRef.current.has(attemptId)) return;
+      setSlow(true);
+      say(
+        "Still waiting — your wallet hasn't answered. Check it for a pending confirmation (it can be hiding behind this window). You can keep waiting or cancel.",
+      );
+    }, 30000);
+    try {
+      const hash = await request;
+      if (potSlowTimerRef.current) {
+        clearTimeout(potSlowTimerRef.current);
+        potSlowTimerRef.current = null;
+      }
+      const wasCancelled = potCancelledRef.current.has(attemptId);
+      potCancelledRef.current.delete(attemptId);
+      setSlow(false);
+      if (wasCancelled) say("Your wallet answered after all — confirming on Base now.");
+      return hash;
+    } catch (e) {
+      if (potSlowTimerRef.current) {
+        clearTimeout(potSlowTimerRef.current);
+        potSlowTimerRef.current = null;
+      }
+      setSlow(false);
+      throw e;
+    }
+  }
+
+  function cancelPotWait() {
+    potCancelledRef.current.add(potAttemptRef.current);
+    if (potSlowTimerRef.current) {
+      clearTimeout(potSlowTimerRef.current);
+      potSlowTimerRef.current = null;
+    }
+    setPotSlow(false);
+    setPotBusy(false);
+    sayPot(
+      "Stopped waiting on screen — but your wallet may still complete this. If it does, the contribution records itself here automatically; check your wallet before trying again so you don't send twice.",
+    );
+  }
+
+  function cancelFinWait() {
+    potCancelledRef.current.add(potAttemptRef.current);
+    if (potSlowTimerRef.current) {
+      clearTimeout(potSlowTimerRef.current);
+      potSlowTimerRef.current = null;
+    }
+    setFinSlow(false);
+    setFinBusy(false);
+    sayFin(
+      "Stopped waiting on screen — but your wallet may still complete this. Check Basescan before trying again so the week isn't paid twice.",
+    );
+  }
+
+  async function recordPendingPot(pending: PendingPot) {
+    setPotRecording(true);
+    try {
+      const auth = await buildAuth();
+      if (!auth) {
+        sayPot(
+          <>
+            The contribution confirmed on Base, but there's no verified Farcaster sign-in to
+            record it under. Open the app inside Farcaster, then tap “Record the contribution”.{" "}
+            <a
+              href={`https://basescan.org/tx/${pending.txHash}`}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="underline font-bold"
+            >
+              View on Basescan
+            </a>
+          </>,
+          true,
+        );
+        return;
+      }
+      const result = await api.recordPotContribution({
+        auth,
+        txHash: pending.txHash,
+        amount: pending.amount,
+        weekId: pending.weekId,
+      });
+      setPendingPot(null);
+      sayPot(
+        <>
+          Confirmed on Base — your {pending.amount} USDC is in the pot.{" "}
+          <a
+            href={`https://basescan.org/tx/${pending.txHash}`}
+            target="_blank"
+            rel="noopener noreferrer"
+            className="underline font-bold"
+          >
+            View on Basescan
+          </a>
+          {result.duplicate ? " (This transaction was already recorded — no double-count.)" : ""}
+        </>,
+      );
+      invalidate();
+      void queryClient.invalidateQueries({ queryKey: ["potBalance"] });
+    } catch (error) {
+      sayPot(
+        <>
+          The contribution confirmed on Base, but recording it failed:{" "}
+          {error instanceof Error ? error.message : "unknown error"}. The money is in the pot —
+          tap “Record the contribution” to finish listing it; the same transaction can't be
+          recorded twice.
+        </>,
+        true,
+      );
+    } finally {
+      setPotRecording(false);
+    }
+  }
+
+  function discardPendingPot() {
+    setPendingPot(null);
+    sayPot(
+      "Discarded — that contribution won't be listed on the pot. The on-chain transfer itself already happened and can't be undone from here.",
+    );
+  }
+
+  async function contributeToPot() {
+    if (!kindnessPot) return;
+    if (!/^\d+(\.\d+)?$/.test(potAmount) || parseFloat(potAmount) <= 0) {
+      sayPot("Pick an amount or type a custom one first.", true);
+      return;
+    }
+    const weekId = kindnessPot.weekId;
+    setPotBusy(true);
+    try {
+      let provider: EthProvider;
+      let account: string;
+      if (walletAccount) {
+        const p = await getEthereumProvider();
+        if (!p)
+          throw new Error(
+            "No wallet found. Open this app inside Farcaster to use your Farcaster wallet, or open it in a browser with a wallet like MetaMask, Coinbase Wallet, or Rabby.",
+          );
+        provider = p;
+        account = walletAccount;
+      } else {
+        const connected = await connectPotWallet(sayPot);
+        if (!connected) {
+          setPotBusy(false);
+          return;
+        }
+        provider = connected.provider;
+        account = connected.account;
+      }
+      await ensureBase(provider);
+      const amountUnits = toUnits(potAmount, 6);
+      // Balances up front, exactly like a tip: never enter the
+      // wallet-waiting state for a wallet that can't pay.
+      const balances = await refreshBalances(provider, account);
+      if (balances) {
+        if (balances.usdcRaw < amountUnits) {
+          sayPot(
+            `This wallet holds ${balances.usdc} USDC on Base — the contribution can't go through from it. Add USDC on Base, or connect a wallet that holds some.`,
+            true,
+          );
+          setPotBusy(false);
+          return;
+        }
+        if (balances.ethRaw === 0n) {
+          sayPot(
+            "This wallet holds no ETH on Base for gas — the contribution can't go through from it. Add a little ETH on Base, or connect a different wallet.",
+            true,
+          );
+          setPotBusy(false);
+          return;
+        }
+      }
+      // USDC approve, then contribute: the contract pulls the USDC
+      // via transferFrom, so it needs an allowance first. An existing
+      // allowance that already covers the amount skips the approval.
+      let allowance: bigint | null = null;
+      try {
+        allowance = await readUsdcAllowance(account);
+      } catch {
+        allowance = null; // a failed read doesn't block — the wallet will say so
+      }
+      if (allowance !== null && allowance < amountUnits) {
+        sayPot(
+          "First, approve the pot contract to pull your USDC — confirm the approval in your wallet.",
+        );
+        const approveData =
+          `${USDC_APPROVE_SELECTOR}${pad64(KINDNESS_POT_CONTRACT_ADDRESS.toLowerCase().replace(/^0x/, ""))}${pad64(amountUnits.toString(16))}`;
+        const approveHash = await runPotTx(
+          provider,
+          { from: account, to: USDC_BASE, data: approveData },
+          sayPot,
+          setPotSlow,
+        );
+        sayPot(
+          <>
+            Approval submitted — waiting for Base to confirm before contributing.{" "}
+            <a
+              href={`https://basescan.org/tx/${approveHash}`}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="underline font-bold"
+            >
+              Track it on Basescan
+            </a>
+          </>,
+        );
+        const approveOutcome = await watchReceipt(provider, approveHash);
+        if (approveOutcome !== "success") {
+          sayPot(
+            "The approval didn't confirm on Base, so the contribution wasn't sent. Nothing moved.",
+            true,
+          );
+          setPotBusy(false);
+          return;
+        }
+      }
+      sayPot("Opening your wallet — confirm the contribution there. Nothing moves until you approve it.");
+      const contributeData =
+        `${POT_CONTRIBUTE_SELECTOR}${pad64(weekId.toString(16))}${pad64(amountUnits.toString(16))}`;
+      const hash = await runPotTx(
+        provider,
+        { from: account, to: KINDNESS_POT_CONTRACT_ADDRESS, data: contributeData },
+        sayPot,
+        setPotSlow,
+      );
+      sayPot(
+        <>
+          Contribution submitted — waiting for Base to confirm before it counts.{" "}
+          <a
+            href={`https://basescan.org/tx/${hash}`}
+            target="_blank"
+            rel="noopener noreferrer"
+            className="underline font-bold"
+          >
+            Track it on Basescan
+          </a>
+        </>,
+      );
+      const outcome = await watchReceipt(provider, hash);
+      if (outcome === "failed") {
+        sayPot("That transaction failed on Base, so the contribution doesn't count.", true);
+        setPotBusy(false);
+        return;
+      }
+      if (outcome === "timeout") {
+        sayPot(
+          <>
+            Still waiting for confirmation on Base — the contribution was submitted but hasn't
+            confirmed yet, so it hasn't counted. Check it on{" "}
+            <a
+              href={`https://basescan.org/tx/${hash}`}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="underline font-bold"
+            >
+              Basescan
+            </a>
+            .
+          </>,
+          true,
+        );
+        setPotBusy(false);
+        return;
+      }
+      const pending: PendingPot = { txHash: hash, amount: potAmount, weekId };
+      setPendingPot(pending);
+      setPotBusy(false);
+      await recordPendingPot(pending);
+      void refreshBalances();
+    } catch (e) {
+      setPotBusy(false);
+      setPotSlow(false);
+      const walletMsg = walletErrorMessage(e);
+      sayPot(
+        walletMsg
+          ? `The contribution didn't go through — ${walletMsg}`
+          : "The contribution didn't go through — your wallet declined it or the network hiccuped. Nothing was recorded.",
+        true,
+      );
+    }
+  }
+
+  // ----- finalize (owner only) -----
+
+  // Builds the payout plan for the week that just ended: the week's
+  // top 3 from the board, each winner's verified Farcaster wallet,
+  // and the exact split of the contract's live balance for that
+  // week. A winner with no verified wallet blocks the whole payout
+  // with a plain message naming them — the contract can only pay
+  // addresses.
+  async function prepareFinalize() {
+    const lw = kindnessPot?.lastWeek;
+    if (!lw || lw.leaders.length === 0) return;
+    setFinBusy(true);
+    setFinStatus(null);
+    setFinPlan(null);
+    try {
+      const winners: { fid: number; name: string; username: string | null; address: string }[] = [];
+      for (const leader of lw.leaders) {
+        if (leader.fid === null) {
+          sayFin("One of the week's leaders has no Farcaster account on record, so they can't be paid on-chain.", true);
+          setFinBusy(false);
+          return;
+        }
+        const name = personName(leader.displayName, leader.username, leader.fid);
+        const res = await api.getRecipientWallets({ fid: leader.fid });
+        const address = res.addresses[0];
+        if (!address) {
+          sayFin(
+            `${name} has no verified Farcaster wallet, so the pot can't pay them on-chain. Ask them to verify a wallet on Farcaster, then finalize the week.`,
+            true,
+          );
+          setFinBusy(false);
+          return;
+        }
+        winners.push({ fid: leader.fid, name, username: leader.username, address });
+      }
+      const total = await readPotBalance(lw.weekId);
+      if (total === 0n) {
+        sayFin(
+          "The pot contract holds 0 USDC for that week — finalizing now would pay out nothing. Contribute to that week's bucket first if it should hold the seed.",
+          true,
+        );
+        setFinBusy(false);
+        return;
+      }
+      const amounts = splitPotUnits(total, winners.length);
+      setFinPlan({
+        weekId: lw.weekId,
+        weekLabel: lw.weekLabel,
+        total: formatUnits(total, 6),
+        winners: winners.map((w, i) => ({ ...w, amount: formatUnits(amounts[i] ?? 0n, 6) })),
+      });
+    } catch (e) {
+      const walletMsg = walletErrorMessage(e);
+      sayFin(
+        walletMsg
+          ? `Couldn't prepare the payout — ${walletMsg}`
+          : "Couldn't prepare the payout — the on-chain read didn't answer. Try again.",
+        true,
+      );
+    }
+    setFinBusy(false);
+  }
+
+  async function sendFinalize() {
+    if (!finPlan) return;
+    const plan = finPlan;
+    setFinBusy(true);
+    try {
+      let provider: EthProvider;
+      let account: string;
+      if (walletAccount) {
+        const p = await getEthereumProvider();
+        if (!p)
+          throw new Error(
+            "No wallet found. Open this app inside Farcaster to use your Farcaster wallet, or open it in a browser with a wallet like MetaMask, Coinbase Wallet, or Rabby.",
+          );
+        provider = p;
+        account = walletAccount;
+      } else {
+        const connected = await connectPotWallet(sayFin);
+        if (!connected) {
+          setFinBusy(false);
+          return;
+        }
+        provider = connected.provider;
+        account = connected.account;
+      }
+      await ensureBase(provider);
+      sayFin("Opening your wallet — confirm the payout there. Nothing moves until you approve it.");
+      const data = encodeFinalizeCalldata(
+        plan.weekId,
+        plan.winners.map((w) => w.address),
+      );
+      const hash = await runPotTx(
+        provider,
+        { from: account, to: KINDNESS_POT_CONTRACT_ADDRESS, data },
+        sayFin,
+        setFinSlow,
+      );
+      sayFin(
+        <>
+          Payout submitted — waiting for Base to confirm.{" "}
+          <a
+            href={`https://basescan.org/tx/${hash}`}
+            target="_blank"
+            rel="noopener noreferrer"
+            className="underline font-bold"
+          >
+            Track it on Basescan
+          </a>
+        </>,
+      );
+      const outcome = await watchReceipt(provider, hash);
+      if (outcome === "failed") {
+        sayFin(
+          "That transaction failed on Base, so the week is not finalized and nothing was paid. If the connected wallet isn't the contract owner (0x222f…3969), that's the usual reason — the contract only accepts the owner's finalize.",
+          true,
+        );
+        setFinBusy(false);
+        return;
+      }
+      if (outcome === "timeout") {
+        sayFin(
+          <>
+            Still waiting for confirmation on Base — the payout was submitted but hasn't
+            confirmed yet. Check it on{" "}
+            <a
+              href={`https://basescan.org/tx/${hash}`}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="underline font-bold"
+            >
+              Basescan
+            </a>{" "}
+            before trying again, so the week isn't paid twice.
+          </>,
+          true,
+        );
+        setFinBusy(false);
+        return;
+      }
+      // The money has moved; record the finalization so the card can
+      // show "Paid out on-chain". A recording failure is reported
+      // separately — it never pretends the payout didn't happen.
+      try {
+        const auth = await buildAuth();
+        if (!auth) throw new Error("no verified Farcaster sign-in in this view");
+        await api.markPotFinalized({
+          auth,
+          weekId: plan.weekId,
+          txHash: hash,
+          winners: plan.winners.map((w) => ({
+            fid: w.fid,
+            address: w.address,
+            amountUsdc: w.amount,
+          })),
+        });
+        setFinPlan(null);
+        sayFin(
+          <>
+            Paid out on-chain — {plan.total} USDC split between the week's top{" "}
+            {plan.winners.length}.{" "}
+            <a
+              href={`https://basescan.org/tx/${hash}`}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="underline font-bold"
+            >
+              View on Basescan
+            </a>
+          </>,
+        );
+        invalidate();
+        void queryClient.invalidateQueries({ queryKey: ["potBalance"] });
+      } catch (error) {
+        sayFin(
+          <>
+            The payout confirmed on Base, but marking the week finalized failed:{" "}
+            {error instanceof Error ? error.message : "unknown error"}. The money has moved —{" "}
+            <a
+              href={`https://basescan.org/tx/${hash}`}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="underline font-bold"
+            >
+              view it on Basescan
+            </a>
+            . Don't finalize the week again; the contract won't allow it.
+          </>,
+          true,
+        );
+      }
+    } catch (e) {
+      const walletMsg = walletErrorMessage(e);
+      sayFin(
+        walletMsg
+          ? `The payout didn't go through — ${walletMsg}`
+          : "The payout didn't go through — your wallet declined it or the network hiccuped. Nothing was paid.",
+        true,
+      );
+    }
+    setFinBusy(false);
+  }
+
   async function sendTip() {
     if (!recipient) {
       sayTip("Pick who you're thanking above first — the tip is recorded as a credit to them.", true);
@@ -1182,6 +1938,55 @@ export function App() {
     : "";
   const kindnessPot = board.data?.kindnessPot ?? null;
   const potLeaders = kindnessPot?.leaders ?? [];
+  // Escrow mode: the contract address is set AND the week-2 gate
+  // (Monday, Dec 28, 2026, 00:00 Asia/Almaty — the instant the
+  // server reports as escrowStartsAt, computed server-side with the
+  // pot's own calendar helpers) has passed. Outside escrow mode
+  // nothing about the pot card changes.
+  const escrowActive =
+    KINDNESS_POT_CONTRACT_ADDRESS !== "" &&
+    kindnessPot !== null &&
+    Date.now() >= Date.parse(kindnessPot.escrowStartsAt);
+  const isPotOwner = fcUser?.fid === 3354673;
+  // The live pot total for the current week, read straight from the
+  // contract with a public-RPC eth_call — no wallet needed to read.
+  const potBalanceQuery = useQuery({
+    queryKey: ["potBalance", kindnessPot?.weekId ?? 0],
+    queryFn: () => readPotBalance(kindnessPot!.weekId),
+    enabled: escrowActive && kindnessPot !== null,
+    refetchInterval: 30000,
+  });
+  const livePotUsdc =
+    potBalanceQuery.data !== undefined ? formatUnits(potBalanceQuery.data, 6) : null;
+  const potContributions = kindnessPot?.contributions ?? [];
+  const potContributedTotal = potContributions.reduce(
+    (sum, c) => sum + (parseFloat(c.amountUsdc) || 0),
+    0,
+  );
+  // What the card shows as this week's pot: the live on-chain total
+  // when it reads, otherwise Ben's 10 USDC seed plus the recorded
+  // contributions (labelled as the fallback where it appears).
+  const displayPotTotal = escrowActive
+    ? (livePotUsdc ?? String(Math.round((10 + potContributedTotal) * 100) / 100))
+    : null;
+  // Prize for a rank from a total, renormalized over how many
+  // leaders the week actually has (2 leaders split 50:30, 1 takes
+  // all) — the same rule the contract applies.
+  function escrowPrizeUsdc(totalStr: string, rankIdx: number, leaderCount: number): string {
+    const total = parseFloat(totalStr) || 0;
+    const weights = [50, 30, 20];
+    const count = Math.max(1, Math.min(3, leaderCount));
+    let weightSum = 0;
+    for (let i = 0; i < count; i++) weightSum += weights[i]!;
+    const share = (weights[rankIdx] ?? 0) / weightSum;
+    return String(Math.round(total * share * 100) / 100);
+  }
+  // The connected wallet isn't the contract owner — the finalize
+  // panel warns plainly (the contract only accepts the owner's
+  // finalize, so the payout would fail on-chain).
+  const finWalletMismatch =
+    walletAccount !== null &&
+    walletAccount.toLowerCase() !== KINDNESS_POT_OWNER_ADDRESS.toLowerCase();
   // Before WEEKLY_KINDNESS_POT_START_MS (Monday, Dec 21, 2026,
   // 00:00 Asia/Almaty, server-side) the pot has not started: the
   // card shows the amount and split plus "Starts Monday, Dec 21",
@@ -1897,14 +2702,20 @@ export function App() {
         {/* ===== Standings tab, part 1: Weekly Kindness Pot, then standings ===== */}
         <div style={{ display: activeTab === "standings" ? undefined : "none" }}>
         {/* Weekly Kindness Pot — first card on the Standings tab.
-            Display only:
-            the app never custodies money; the owner pays winners
-            manually with the tip feature. Ranking is by credits
-            received in the current calendar week (Monday 00:00 –
-            Sunday 23:59, Asia/Almaty), ties by earliest received.
-            Before the official start (Monday, Dec 21, 2026, 00:00
-            Asia/Almaty) the card shows only the amount, the split,
-            and "Starts Monday, Dec 21" — no leaders, no prizes. */}
+            Week 1 (Dec 21–27, 2026): display only — the app never
+            custodies money; the owner pays winners manually with
+            the tip feature. From week 2 (Dec 28, 2026) in escrow
+            mode (KINDNESS_POT_CONTRACT_ADDRESS set + the gate
+            passed) the card additionally shows the live on-chain
+            pot total, the contributor list, the contribute flow,
+            and the owner's finalize panel — the money itself lives
+            in the KindnessPot contract, never in the app. Ranking
+            is by credits received in the current calendar week
+            (Monday 00:00 – Sunday 23:59, Asia/Almaty), ties by
+            earliest received. Before the official start (Monday,
+            Dec 21, 2026, 00:00 Asia/Almaty) the card shows only the
+            amount, the split, and "Starts Monday, Dec 21" — no
+            leaders, no prizes. */}
         <section
           className="rounded-2xl p-3.5 mb-3"
           style={{
@@ -1922,13 +2733,15 @@ export function App() {
               className="text-sm font-extrabold px-2.5 py-1 rounded-full"
               style={{ background: "var(--gold-soft)", color: "var(--gold)" }}
             >
-              {potNotStarted
-                ? kindnessPot
-                  ? `${kindnessPot.totalUsdc} USDC`
-                  : "10 USDC"
-                : kindnessPot
-                  ? `${kindnessPot.totalUsdc} USDC this week`
-                  : "10 USDC this week"}
+              {escrowActive && displayPotTotal !== null
+                ? `${displayPotTotal} USDC this week`
+                : potNotStarted
+                  ? kindnessPot
+                    ? `${kindnessPot.totalUsdc} USDC`
+                    : "10 USDC"
+                  : kindnessPot
+                    ? `${kindnessPot.totalUsdc} USDC this week`
+                    : "10 USDC this week"}
             </span>
           </div>
           {potNotStarted ? (
@@ -1945,15 +2758,24 @@ export function App() {
               <p className="m-0 mt-1.5 text-sm" style={{ color: "var(--dim)" }}>
                 Split 50/30/20 — 1st wins{" "}
                 <b style={{ color: "var(--text)" }}>
-                  {kindnessPot?.prizesUsdc[0] ?? 5} USDC
+                  {escrowActive && displayPotTotal !== null
+                    ? escrowPrizeUsdc(displayPotTotal, 0, 3)
+                    : (kindnessPot?.prizesUsdc[0] ?? 5)}{" "}
+                  USDC
                 </b>
                 {" · "}2nd{" "}
                 <b style={{ color: "var(--text)" }}>
-                  {kindnessPot?.prizesUsdc[1] ?? 3} USDC
+                  {escrowActive && displayPotTotal !== null
+                    ? escrowPrizeUsdc(displayPotTotal, 1, 3)
+                    : (kindnessPot?.prizesUsdc[1] ?? 3)}{" "}
+                  USDC
                 </b>
                 {" · "}3rd{" "}
                 <b style={{ color: "var(--text)" }}>
-                  {kindnessPot?.prizesUsdc[2] ?? 2} USDC
+                  {escrowActive && displayPotTotal !== null
+                    ? escrowPrizeUsdc(displayPotTotal, 2, 3)
+                    : (kindnessPot?.prizesUsdc[2] ?? 2)}{" "}
+                  USDC
                 </b>
               </p>
               <p className="m-0 mt-1 text-sm font-bold">
@@ -1962,10 +2784,19 @@ export function App() {
                   <span style={{ color: "var(--dim)" }}> · {kindnessPot.weekLabel}</span>
                 ) : null}
               </p>
+              {escrowActive ? (
+                <p className="m-0 mt-1 text-xs" style={{ color: "var(--dim)" }}>
+                  {potBalanceQuery.isError
+                    ? "Live total from the pot contract on Base — the on-chain read didn't answer, so this shows Ben's seed plus the contributions recorded here. Includes community contributions."
+                    : "Live total from the pot contract on Base — includes community contributions."}
+                </p>
+              ) : null}
             </>
           )}
           <p className="m-0 mt-0.5 text-sm" style={{ color: "var(--dim)" }}>
-            Funded by @bhammond · paid out in tips
+            {escrowActive
+              ? "Ben seeds 10 USDC each week · anyone can add to the pot"
+              : "Funded by @bhammond · paid out in tips"}
           </p>
           <p className="m-0 mt-1 text-xs" style={{ color: "var(--dim)" }}>
             Winners will be paid in USDC on base - kindness immortalized on-chain.
@@ -2036,7 +2867,10 @@ export function App() {
                     </ProfileLink>
                     <span className="text-right flex-none">
                       <b className="block text-sm leading-none">
-                        {leader.prizeUsdc} USDC
+                        {escrowActive && displayPotTotal !== null
+                          ? escrowPrizeUsdc(displayPotTotal, idx, potLeaders.length)
+                          : leader.prizeUsdc}{" "}
+                        USDC
                       </b>
                       <span
                         className="text-[11px] font-extrabold uppercase"
@@ -2051,14 +2885,368 @@ export function App() {
             </div>
           )}
 
+          {/* ===== Escrow (week 2 onward): contributors, contribute,
+              finalize. Rendered only in escrow mode — contract address
+              set and the Dec 28, 2026 gate passed. ===== */}
+          {escrowActive && potContributions.length > 0 ? (
+            <div className="mt-3">
+              <p
+                className="m-0 text-xs font-extrabold uppercase"
+                style={{ color: "var(--dim)", letterSpacing: "0.05em" }}
+              >
+                Contributed to this week's pot
+              </p>
+              <div className="mt-1">
+                {potContributions.slice(0, 8).map((c) => {
+                  const cName = personName(c.displayName, c.username, c.fid);
+                  return (
+                    <div
+                      key={c.id}
+                      className="flex items-center gap-2.5 py-1.5"
+                      style={{ borderTop: "1px solid var(--border)" }}
+                    >
+                      <ProfileLink
+                        fid={c.fid}
+                        username={c.username}
+                        name={cName}
+                        className="flex items-center gap-2.5 flex-1 min-w-0"
+                      >
+                        <Avatar name={cName} pfpUrl={c.pfpUrl} size={26} />
+                        <b className="text-sm truncate">{cName}</b>
+                      </ProfileLink>
+                      <span className="text-sm font-bold flex-none">{c.amountUsdc} USDC</span>
+                    </div>
+                  );
+                })}
+              </div>
+              {potContributions.length > 8 ? (
+                <p className="m-0 mt-1 text-xs font-bold" style={{ color: "var(--dim)" }}>
+                  + {potContributions.length - 8} more
+                </p>
+              ) : null}
+            </div>
+          ) : null}
+
+          {escrowActive ? (
+            <div
+              className="mt-3 rounded-xl px-3 py-3"
+              style={{ background: "var(--bg)" }}
+              aria-label="Contribute to the pot"
+            >
+              <p className="m-0 text-sm font-extrabold">Contribute to the pot</p>
+              <p className="m-0 mt-0.5 text-sm leading-snug" style={{ color: "var(--dim)" }}>
+                Add USDC to this week's pot from your wallet on Base. It goes into the
+                KindnessPot escrow contract — the app never holds it — and is paid out to the
+                week's winners on-chain when the week is finalized.
+              </p>
+              {fcUser ? (
+                <>
+                  <span className="block text-sm font-bold mt-3 mb-1.5" id="potAmtLabel">
+                    Amount (USDC)
+                  </span>
+                  <div className="flex flex-wrap gap-1.5" role="group" aria-labelledby="potAmtLabel">
+                    {potPresets.map((a) => (
+                      <button
+                        key={a}
+                        type="button"
+                        aria-pressed={potCustom.trim() === "" && activePotPreset === a}
+                        onClick={() => {
+                          setPotPreset(a);
+                          setPotCustom("");
+                        }}
+                        className="rounded-full px-3.5 py-2 text-sm font-bold"
+                        style={{
+                          background:
+                            potCustom.trim() === "" && activePotPreset === a
+                              ? "var(--accent)"
+                              : "var(--surface)",
+                          color:
+                            potCustom.trim() === "" && activePotPreset === a
+                              ? "var(--on-accent)"
+                              : "var(--text)",
+                          border: `1px solid ${
+                            potCustom.trim() === "" && activePotPreset === a
+                              ? "var(--accent)"
+                              : "var(--border)"
+                          }`,
+                        }}
+                      >
+                        {a} USDC
+                      </button>
+                    ))}
+                  </div>
+                  <input
+                    maxLength={16}
+                    type="text"
+                    inputMode="decimal"
+                    aria-label="Custom contribution amount in USDC"
+                    placeholder="Custom amount"
+                    value={potCustom}
+                    onChange={(e) => setPotCustom(e.target.value)}
+                    className="w-full rounded-xl px-3 py-2.5 text-[15px] mt-2"
+                    style={{
+                      background: "var(--surface)",
+                      border: "1px solid var(--border)",
+                      color: "var(--text)",
+                    }}
+                  />
+                  <div className="flex items-center gap-2.5 mt-3">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        if (!walletAccount) void connectPotWallet(sayPot);
+                        else void refreshBalances();
+                      }}
+                      className="rounded-xl px-3.5 py-2 font-extrabold text-sm"
+                      style={{
+                        background: walletAccount ? "var(--surface-alt)" : "var(--accent)",
+                        color: walletAccount ? "var(--text)" : "var(--on-accent)",
+                      }}
+                    >
+                      {walletAccount ? "Wallet connected" : "Connect wallet"}
+                    </button>
+                    {walletAccount ? (
+                      <span className="text-sm font-bold" style={{ color: "var(--dim)" }}>
+                        {shortAddr(walletAccount)}
+                      </span>
+                    ) : null}
+                  </div>
+                  {walletAccount ? (
+                    <p className="m-0 mt-1.5 text-sm" style={{ color: "var(--dim)" }}>
+                      {walletBalances ? (
+                        <>
+                          On Base: <b style={{ color: "var(--text)" }}>{walletBalances.eth} ETH</b>
+                          {" · "}
+                          <b style={{ color: "var(--text)" }}>{walletBalances.usdc} USDC</b>
+                          {balancesLoading ? " · refreshing…" : ""}
+                        </>
+                      ) : balancesLoading ? (
+                        "Reading this wallet's balances on Base…"
+                      ) : balancesError ? (
+                        "Couldn't read this wallet's balances on Base — tap “Wallet connected” to try again."
+                      ) : (
+                        "Balances on Base will show here once they're read."
+                      )}
+                    </p>
+                  ) : null}
+                  <button
+                    type="button"
+                    onClick={() => void contributeToPot()}
+                    disabled={potBusy || potRecording}
+                    className="w-full rounded-xl py-3 font-extrabold text-[15px] mt-3 disabled:opacity-60"
+                    style={{ background: "var(--gold-coin)", color: "#3D2A00" }}
+                  >
+                    {potBusy
+                      ? "Working with your wallet…"
+                      : `Contribute${potAmount ? ` — ${potAmount} USDC` : ""}`}
+                  </button>
+                  {potBusy && potSlow ? (
+                    <button
+                      type="button"
+                      onClick={cancelPotWait}
+                      className="w-full rounded-xl py-2.5 font-extrabold text-sm mt-2"
+                      style={{ background: "var(--surface-alt)", color: "var(--accent)" }}
+                    >
+                      Cancel waiting
+                    </button>
+                  ) : null}
+                  {pendingPot ? (
+                    <>
+                      <button
+                        type="button"
+                        onClick={() => void recordPendingPot(pendingPot)}
+                        disabled={potRecording}
+                        className="w-full rounded-xl py-2.5 font-extrabold text-sm mt-2 disabled:opacity-60"
+                        style={{ background: "var(--surface-alt)", color: "var(--accent)" }}
+                      >
+                        {potRecording ? "Recording…" : "Record the contribution"}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={discardPendingPot}
+                        disabled={potRecording}
+                        className="w-full rounded-xl py-2 font-bold text-sm mt-1.5 disabled:opacity-60"
+                        style={{ color: "var(--dim)" }}
+                      >
+                        Discard this contribution record
+                      </button>
+                    </>
+                  ) : null}
+                  {potStatus ? (
+                    <div
+                      role="status"
+                      className="mt-3 rounded-xl px-3 py-2.5 text-sm leading-snug"
+                      style={{
+                        background: potStatus.isErr ? "var(--danger-soft)" : "var(--gold-soft)",
+                        color: potStatus.isErr ? "var(--danger)" : "var(--text)",
+                      }}
+                    >
+                      {potStatus.msg}
+                    </div>
+                  ) : null}
+                </>
+              ) : (
+                <p className="m-0 mt-2 text-sm" style={{ color: "var(--dim)" }}>
+                  You're viewing outside Farcaster. Open the app inside Farcaster to contribute —
+                  it needs your verified sign-in and your wallet.
+                </p>
+              )}
+            </div>
+          ) : null}
+
+          {escrowActive &&
+          kindnessPot.lastWeek &&
+          (kindnessPot.lastWeek.finalized !== null ||
+            (isPotOwner && kindnessPot.lastWeek.leaders.length > 0)) ? (
+            <div
+              className="mt-3 rounded-xl px-3 py-3"
+              style={{ background: "var(--bg)" }}
+              aria-label="Last week's pot payout"
+            >
+              {kindnessPot.lastWeek.finalized ? (
+                <>
+                  <p className="m-0 text-sm font-extrabold">
+                    Last week ({kindnessPot.lastWeek.weekLabel}) — paid out on-chain
+                  </p>
+                  <div className="mt-1.5">
+                    {kindnessPot.lastWeek.finalized.winners.map((w) => (
+                      <p key={`${w.fid}-${w.address}`} className="m-0 text-sm leading-snug">
+                        <b>{w.username ? `@${w.username}` : `Farcaster member #${w.fid}`}</b>{" "}
+                        — {w.amountUsdc} USDC
+                      </p>
+                    ))}
+                  </div>
+                  <a
+                    href={`https://basescan.org/tx/${kindnessPot.lastWeek.finalized.txHash}`}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="inline-flex items-center gap-1 underline text-sm font-bold mt-1.5"
+                    style={{ color: "var(--accent)" }}
+                  >
+                    View on Basescan <ExternalLink size={11} />
+                  </a>
+                </>
+              ) : (
+                <>
+                  <p className="m-0 text-sm font-extrabold">
+                    Finalize last week ({kindnessPot.lastWeek.weekLabel})
+                  </p>
+                  <p className="m-0 mt-0.5 text-sm leading-snug" style={{ color: "var(--dim)" }}>
+                    The week ended Sunday night. Finalizing pays the week's whole pot to its
+                    top {kindnessPot.lastWeek.leaders.length} from the board, split 50/30/20,
+                    in one on-chain transaction from your wallet.
+                  </p>
+                  <div className="mt-1.5">
+                    {kindnessPot.lastWeek.leaders.map((leader, idx) => (
+                      <p key={leader.key} className="m-0 text-sm leading-snug">
+                        <b>
+                          {idx + 1}.{" "}
+                          {personName(leader.displayName, leader.username, leader.fid)}
+                        </b>{" "}
+                        <span style={{ color: "var(--dim)" }}>
+                          · {leader.receivedCount}{" "}
+                          {leader.receivedCount === 1 ? "thank" : "thanks"} received
+                        </span>
+                      </p>
+                    ))}
+                  </div>
+                  {!finPlan ? (
+                    <button
+                      type="button"
+                      onClick={() => void prepareFinalize()}
+                      disabled={finBusy}
+                      className="w-full rounded-xl py-3 font-extrabold text-[15px] mt-3 disabled:opacity-60"
+                      style={{ background: "var(--gold-coin)", color: "#3D2A00" }}
+                    >
+                      {finBusy ? "Preparing the payout…" : "Finalize week"}
+                    </button>
+                  ) : (
+                    <>
+                      <div
+                        className="mt-3 rounded-xl px-3 py-2.5"
+                        style={{ background: "var(--surface)", border: "1px solid var(--border)" }}
+                      >
+                        {finPlan.winners.map((w) => (
+                          <p key={w.fid} className="m-0 text-sm leading-snug">
+                            <b>{w.name}</b>{" "}
+                            <span className="font-mono" style={{ color: "var(--dim)" }}>
+                              ({shortAddr(w.address)})
+                            </span>{" "}
+                            — <b>{w.amount} USDC</b>
+                          </p>
+                        ))}
+                        <p className="m-0 mt-1 text-sm" style={{ color: "var(--dim)" }}>
+                          Total payout: <b style={{ color: "var(--text)" }}>{finPlan.total} USDC</b>{" "}
+                          from the pot contract.
+                        </p>
+                      </div>
+                      {finWalletMismatch ? (
+                        <p
+                          className="m-0 mt-2 rounded-xl px-3 py-2.5 text-sm font-bold"
+                          style={{ background: "var(--danger-soft)", color: "var(--danger)" }}
+                          role="alert"
+                        >
+                          The connected wallet ({walletAccount ? shortAddr(walletAccount) : ""})
+                          isn't the pot contract's owner (0x222f…3969) — the contract will reject
+                          this payout. Connect Ben's wallet before paying out.
+                        </p>
+                      ) : null}
+                      <button
+                        type="button"
+                        onClick={() => void sendFinalize()}
+                        disabled={finBusy}
+                        className="w-full rounded-xl py-3 font-extrabold text-[15px] mt-3 disabled:opacity-60"
+                        style={{ background: "var(--gold-coin)", color: "#3D2A00" }}
+                      >
+                        {finBusy ? "Working with your wallet…" : `Pay out ${finPlan.total} USDC on-chain`}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setFinPlan(null)}
+                        disabled={finBusy}
+                        className="w-full rounded-xl py-2 font-bold text-sm mt-1.5 disabled:opacity-60"
+                        style={{ color: "var(--dim)" }}
+                      >
+                        Not yet
+                      </button>
+                    </>
+                  )}
+                  {finBusy && finSlow ? (
+                    <button
+                      type="button"
+                      onClick={cancelFinWait}
+                      className="w-full rounded-xl py-2.5 font-extrabold text-sm mt-2"
+                      style={{ background: "var(--surface-alt)", color: "var(--accent)" }}
+                    >
+                      Cancel waiting
+                    </button>
+                  ) : null}
+                  {finStatus ? (
+                    <div
+                      role="status"
+                      className="mt-3 rounded-xl px-3 py-2.5 text-sm leading-snug"
+                      style={{
+                        background: finStatus.isErr ? "var(--danger-soft)" : "var(--gold-soft)",
+                        color: finStatus.isErr ? "var(--danger)" : "var(--text)",
+                      }}
+                    >
+                      {finStatus.msg}
+                    </div>
+                  ) : null}
+                </>
+              )}
+            </div>
+          ) : null}
+
           <p className="m-0 mt-3 text-sm leading-snug" style={{ color: "var(--dim)" }}>
             Ranked by thanks <b style={{ color: "var(--text)" }}>received</b> this
             week — not by giving and not by total score — so nobody can farm their
             way in. You climb by being thanked.
           </p>
           <p className="m-0 mt-1.5 text-xs leading-snug" style={{ color: "var(--dim)" }}>
-            Display only — the app never holds the money. Winners are paid manually
-            with the tip feature on the Give tab.
+            {escrowActive
+              ? "The pot is held by the KindnessPot escrow contract on Base — the app never touches it. When the week ends, the owner finalizes it and the contract pays the winners on-chain."
+              : "Display only — the app never holds the money. Winners are paid manually with the tip feature on the Give tab."}
           </p>
         </section>
 
