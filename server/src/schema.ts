@@ -1,0 +1,110 @@
+// Drizzle schema for NS Kindness Credits v2.
+//
+// One table: `credits`. Every row is one kindness credit on the shared
+// board — either a plain thank-you (kind = "credit") or an on-chain tip
+// that confirmed on Base (kind = "tip", category = "tip", tx_hash set).
+// There are deliberately no seed/sample rows anywhere: the board starts
+// empty and nothing re-creates starter content.
+//
+// Identity columns are snapshots resolved server-side at write time:
+// the giver comes only from a verified Farcaster Quick Auth token (fid
+// from the token, profile resolved from that fid), so giver_fid is set
+// and giver_verified is 1 on every row — the production build has no
+// typed-name fallback. The recipient is always a real Farcaster account
+// picked from user search, resolved server-side from the recipient fid
+// the client picked.
+//
+// Weekly Kindness Pot escrow rows (from week 2, Dec 28, 2026):
+// a contribution to the on-chain KindnessPot contract is recorded as a
+// credit row with kind = "pot" — the contributor fills BOTH the giver
+// and recipient snapshot columns (a contribution is to the pot, not to
+// a person), category is "pot", tip_token is "USDC", tip_amount is the
+// contributed amount, tx_hash is the contribute transaction (unique —
+// one row per transaction), and pot_week_id is the week's Monday
+// 00:00 Asia/Almaty as a unix timestamp in seconds (the contract's
+// weekId). Pot rows are NOT kindness credits: getBoard excludes them
+// from the feed, standings, scores, and Kindness paid, and returns
+// them separately as the current week's contributor list.
+//
+// A third table, `pot_finalizations`, holds one row per finalized pot
+// week: the weekId (unix seconds, primary key), the finalize
+// transaction hash, and the winners + amounts actually paid, stored
+// as JSON ([{ fid, username, address, amountUsdc }]). A row exists
+// only after the owner's finalize transaction confirmed on Base.
+//
+// A second table, `notification_tokens`, holds one Farcaster mini app
+// notification token per fid — the token + notification URL a Farcaster
+// client issued when that member added the app / enabled notifications,
+// delivered to the webhook (see handleWebhook in actions.ts). It is the
+// same shared store as the board: giveCredit looks the recipient's fid
+// up here after a write and sends them a notification when a row
+// exists. Rows are deleted when the member disables notifications or
+// removes the app, or when the notification endpoint reports the token
+// as invalid.
+
+import { index, integer, sqliteTable, text, uniqueIndex } from "drizzle-orm/sqlite-core";
+
+export const credits = sqliteTable(
+  "credits",
+  {
+    id: integer("id").primaryKey({ autoIncrement: true }),
+    kind: text("kind", { enum: ["credit", "tip", "pot"] }).notNull().default("credit"),
+    giverFid: integer("giver_fid"),
+    giverUsername: text("giver_username"),
+    giverDisplayName: text("giver_display_name"),
+    giverPfpUrl: text("giver_pfp_url"),
+    giverVerified: integer("giver_verified", { mode: "boolean" }).notNull().default(false),
+    recipientFid: integer("recipient_fid").notNull(),
+    recipientUsername: text("recipient_username"),
+    recipientDisplayName: text("recipient_display_name"),
+    recipientPfpUrl: text("recipient_pfp_url"),
+    category: text("category").notNull(),
+    note: text("note").notNull().default(""),
+    txHash: text("tx_hash"),
+    tipToken: text("tip_token"),
+    tipAmount: text("tip_amount"),
+    tipAddress: text("tip_address"),
+    // Kind "pot" rows only: the escrow week this contribution belongs
+    // to — the week's Monday 00:00 Asia/Almaty as a unix timestamp in
+    // SECONDS (the KindnessPot contract's weekId). Null on every
+    // credit / tip row.
+    potWeekId: integer("pot_week_id"),
+    idempotencyKey: text("idempotency_key"),
+    createdAt: integer("created_at", { mode: "timestamp_ms" })
+      .notNull()
+      .$defaultFn(() => new Date()),
+  },
+  (table) => [
+    uniqueIndex("credits_tx_hash_unique").on(table.txHash),
+    uniqueIndex("credits_idempotency_key_unique").on(table.idempotencyKey),
+    index("credits_created_at_idx").on(table.createdAt),
+  ],
+);
+
+export const potFinalizations = sqliteTable(
+  "pot_finalizations",
+  {
+    // The finalized week: Monday 00:00 Asia/Almaty as a unix
+    // timestamp in seconds (the contract's weekId). One row per week.
+    weekId: integer("week_id").primaryKey(),
+    txHash: text("tx_hash").notNull(),
+    // JSON: [{ fid, username, address, amountUsdc }] — the winners
+    // the finalize transaction paid and the exact USDC amount each
+    // received (decimal string), as computed from the contract's
+    // week balance at finalize time.
+    winnersJson: text("winners_json").notNull(),
+    createdAt: integer("created_at", { mode: "timestamp_ms" })
+      .notNull()
+      .$defaultFn(() => new Date()),
+  },
+  (table) => [uniqueIndex("pot_finalizations_tx_hash_unique").on(table.txHash)],
+);
+
+export const notificationTokens = sqliteTable("notification_tokens", {
+  fid: integer("fid").primaryKey(),
+  token: text("token").notNull(),
+  notificationUrl: text("notification_url").notNull(),
+  updatedAt: integer("updated_at", { mode: "timestamp_ms" })
+    .notNull()
+    .$defaultFn(() => new Date()),
+});

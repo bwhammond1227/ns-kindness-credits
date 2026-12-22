@@ -1,0 +1,1851 @@
+// Actions for NS Kindness Credits v2.
+//
+// The board is shared: every credit lives in the server-side `credits`
+// table, so the feed, standings, scores, and "most thanked this week"
+// are computed from the same rows for every viewer. There is no seed or
+// sample data anywhere — the board starts empty.
+//
+// Identity is never taken on the client's word. This is the
+// production build: every write requires a Farcaster Quick Auth token.
+// The server verifies it itself — RS256 signature against Farcaster's
+// JWKS, issuer / audience / expiry checked, audience pinned to
+// ns-kindness-credits.vercel.app — and takes the giver's fid from the
+// token's `sub` claim. The giver's username / display name / pfp stored
+// with the credit are resolved server-side from that verified fid via
+// Warpcast's public user-by-fid endpoint. The request schema has no
+// giver name fields at all, so there is nothing to spoof. There is no
+// preview / typed-name fallback: a write without a verified token is
+// rejected, and every credit on the board is from a verified giver.
+//
+// Recipients are always real Farcaster accounts: the client picks one
+// from `searchUsers` (Warpcast's public user search) and sends only
+// the recipient fid; the server resolves the recipient's profile from
+// that fid at write time.
+//
+// Tip address auto-fill: the same user-by-fid lookup also returns the
+// account's verified Ethereum addresses (Warpcast's `extras.ethWallets`
+// — the addresses the account itself verified on Farcaster). The
+// `getRecipientWallets` action exposes them so the tip form can
+// pre-fill the recipient's first verified wallet instead of making the
+// giver paste an address. Addresses are only ever the ones Warpcast
+// reports for that fid — never invented, guessed, or derived.
+//
+// Anti-spam, all enforced server-side:
+// - Nobody can thank themselves (verified fid equality).
+// - Idempotency: the client generates one key per form submission; a
+//   retried / double-submitted write returns the existing credit
+//   instead of inserting a second row (unique index backs this up).
+// - Duplicate guard: the same giver thanking the same person for the
+//   same category within 15 minutes is rejected.
+// - Per-pair daily limit: at most ONE regular credit per giver →
+//   recipient per Asia/Almaty calendar day (the same zone the Weekly
+//   Kindness Pot's calendar week runs on). A second thank-you to the
+//   same person on the same Almaty day is rejected with a plain
+//   message the give form displays. Tips are EXEMPT: a tip is a
+//   real-money payment backed by an on-chain transaction, so it
+//   records whenever it confirms — even to someone the giver already
+//   thanked today — and tip rows never count toward this limit.
+// - Rate limits: at most 20 plain credits per giver per rolling hour,
+//   and at most 5 credits from one giver to the same recipient per
+//   rolling 24 hours.
+// - Tips: a tip credit is recorded only after the client's wallet has
+//   seen a successful on-chain receipt, and the tx hash is unique —
+//   one hash can only ever create one tip credit (no replay, no
+//   double counting). The public Base RPC endpoints do not answer
+//   from this runtime (probed at build time), so receipt confirmation
+//   stays with the wallet provider, exactly as in v1; the guards
+//   above are what the server itself enforces.
+//
+// Weekly Kindness Pot escrow (week 2 onward — see the escrow
+// constants below):
+// - From Monday Dec 28, 2026 the pot lives in the KindnessPot escrow
+//   contract on Base (contracts/KindnessPot.sol). Anyone can
+//   contribute USDC to the current week's bucket on-chain; the app
+//   only RECORDS contributions after the contributor's wallet has
+//   confirmed the transaction, as kind "pot" rows in the credits
+//   table (tx hash unique — one row per transaction, same guard as
+//   tips). Pot rows are not kindness credits: getBoard excludes them
+//   from the feed, standings, scores, Most Thanked, and Kindness
+//   paid, and returns them separately as the week's contributor list.
+// - `markPotFinalized` records a week's on-chain payout after the
+//   owner's finalize transaction confirms: caller must be the pot
+//   owner (fid 3354673, @bhammond — the contract's owner is his
+//   wallet), the week must have ended and not already be finalized,
+//   and the winners + amounts are stored verbatim from the client's
+//   confirmed split so the card can show "Paid out on-chain".
+// - Week 1 (Dec 21–27, 2026) is untouched by all of this: Ben-funded,
+//   paid manually, exactly as announced.
+//
+// Notifications (Farcaster mini app notifications):
+// - `handleWebhook` receives the events Farcaster clients POST to the
+//   production webhookUrl (https://ns-kindness-credits.vercel.app/api/webhook;
+//   the deploy package's api/webhook.js is wired to the same logic).
+//   Events arrive as a JSON Farcaster Signature envelope ({ header,
+//   payload, signature } — header/payload base64url JSON; the fid is in
+//   the header, the event + optional notificationDetails in the
+//   payload). miniapp_added / frame_added and notifications_enabled
+//   store the fid's notification token + URL (when details are
+//   present); notifications_disabled and miniapp_removed /
+//   frame_removed delete it. Tokens live in the `notification_tokens`
+//   table — the same shared store as the board, keyed by fid.
+// - After a giveCredit write succeeds, the recipient is notified when
+//   they have a stored token: one POST to their token URL with
+//   notificationId `kindness-credit-<credit id>` (the idempotency key
+//   the client dedupes on, so retries never double-notify), title
+//   "You got a kindness credit", a short body naming the giver and
+//   category, and targetUrl = the app home URL. A notification failure
+//   NEVER fails the credit: the send runs after the write and swallows
+//   every error. When the notification endpoint reports the token in
+//   `invalidTokens` the stored token is deleted; `rateLimitedTokens`
+//   keeps it (the send can succeed later).
+// - Webhook trust boundary: events are accepted ONLY as the signed
+//   envelope (the plain decoded shape is not accepted), and a
+//   notification URL is stored — and later sent to — only when it is
+//   an https URL on Farcaster's own notification endpoint host
+//   (api.farcaster.xyz, the host in the mini app specification's
+//   notificationDetails example). The envelope's JFS signature is not
+//   verified (that needs a hub / key-registry lookup this deployment
+//   has no key for), so the host pin is what stops a forged event from
+//   redirecting a member's notifications — giver name, category, note,
+//   and the member's token — to an attacker-controlled host: a forged
+//   event can at worst register the genuine endpoint (with a token
+//   that endpoint itself rejects) or delete a token. Credits and
+//   identity never depend on the webhook at all.
+
+import { defineAction, z, type ActionsModule, type Ctx } from "@hatch/space-sdk";
+import { desc, eq } from "drizzle-orm";
+import * as schema from "./schema";
+
+const CATEGORIES = ["helped", "intro", "generous", "fixed", "gear", "knowledge", "fed", "day"] as const;
+const WEEK_MS = 7 * 24 * 3600 * 1000;
+// The Weekly Kindness Pot runs on a true calendar week in Astana:
+// Monday 00:00 through Sunday 23:59, Asia/Almaty. ("Most Thanked this
+// week" deliberately keeps its separate trailing-7-day window.)
+const POT_TIME_ZONE = "Asia/Almaty";
+
+// How far a time zone's wall clock is ahead of UTC at an instant, in
+// ms — derived from Intl formatting so no fixed offset is assumed.
+function tzOffsetMs(timeZone: string, dateMs: number): number {
+  const dtf = new Intl.DateTimeFormat("en-US", {
+    timeZone,
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+    hour: "2-digit",
+    minute: "2-digit",
+    second: "2-digit",
+    hourCycle: "h23",
+  });
+  const parts = dtf.formatToParts(new Date(dateMs));
+  const get = (type: string): number =>
+    Number(parts.find((p) => p.type === type)?.value ?? "0");
+  const hourRaw = get("hour");
+  const hour = hourRaw === 24 ? 0 : hourRaw;
+  const asUtc = Date.UTC(
+    get("year"),
+    get("month") - 1,
+    get("day"),
+    hour,
+    get("minute"),
+    get("second"),
+  );
+  return asUtc - Math.floor(dateMs / 1000) * 1000;
+}
+
+// The UTC instant of 00:00 wall-clock time on a calendar date in a
+// time zone. The offset is resolved twice so a zone change at
+// midnight still lands on the right instant.
+function wallMidnightToUtcMs(
+  timeZone: string,
+  year: number,
+  month: number,
+  day: number,
+): number {
+  const guess = Date.UTC(year, month - 1, day, 0, 0, 0);
+  const offset = tzOffsetMs(timeZone, guess);
+  let utc = guess - offset;
+  const offset2 = tzOffsetMs(timeZone, utc);
+  if (offset2 !== offset) utc = guess - offset2;
+  return utc;
+}
+
+// The current calendar week in POT_TIME_ZONE: Monday 00:00:00.000
+// through Sunday 23:59:59.999 local time, plus a short label for the
+// card ("Dec 14–20", or "Dec 29 – Jan 4" across a month boundary).
+function calendarWeekRange(nowMs: number): {
+  startMs: number;
+  endMs: number;
+  label: string;
+} {
+  const dtf = new Intl.DateTimeFormat("en-US", {
+    timeZone: POT_TIME_ZONE,
+    year: "numeric",
+    month: "numeric",
+    day: "numeric",
+    weekday: "short",
+  });
+  const parts = dtf.formatToParts(new Date(nowMs));
+  const getStr = (type: string): string =>
+    parts.find((p) => p.type === type)?.value ?? "";
+  const year = Number(getStr("year"));
+  const month = Number(getStr("month"));
+  const day = Number(getStr("day"));
+  const weekdayIndex: Record<string, number> = {
+    Mon: 0,
+    Tue: 1,
+    Wed: 2,
+    Thu: 3,
+    Fri: 4,
+    Sat: 5,
+    Sun: 6,
+  };
+  const daysSinceMonday = weekdayIndex[getStr("weekday")] ?? 0;
+  const monday = new Date(Date.UTC(year, month - 1, day - daysSinceMonday));
+  const monY = monday.getUTCFullYear();
+  const monM = monday.getUTCMonth() + 1;
+  const monD = monday.getUTCDate();
+  const nextMonday = new Date(Date.UTC(monY, monM - 1, monD + 7));
+  const startMs = wallMidnightToUtcMs(POT_TIME_ZONE, monY, monM, monD);
+  const nextMs = wallMidnightToUtcMs(
+    POT_TIME_ZONE,
+    nextMonday.getUTCFullYear(),
+    nextMonday.getUTCMonth() + 1,
+    nextMonday.getUTCDate(),
+  );
+  const endMs = nextMs - 1;
+  const mdFmt = new Intl.DateTimeFormat("en-US", {
+    timeZone: POT_TIME_ZONE,
+    month: "numeric",
+    day: "numeric",
+  });
+  const startMd = mdFmt.formatToParts(new Date(startMs));
+  const endMd = mdFmt.formatToParts(new Date(endMs));
+  const startMonth = Number(startMd.find((p) => p.type === "month")?.value ?? "0");
+  const endMonth = Number(endMd.find((p) => p.type === "month")?.value ?? "0");
+  const endDay = Number(endMd.find((p) => p.type === "day")?.value ?? "0");
+  const labelFmt = new Intl.DateTimeFormat("en-US", {
+    timeZone: POT_TIME_ZONE,
+    month: "short",
+    day: "numeric",
+  });
+  const startLabel = labelFmt.format(new Date(startMs));
+  const endLabel = labelFmt.format(new Date(endMs));
+  const label =
+    startMonth === endMonth ? `${startLabel}–${endDay}` : `${startLabel} – ${endLabel}`;
+  return { startMs, endMs, label };
+}
+// The UTC instant of 00:00 today in POT_TIME_ZONE (Asia/Almaty) —
+// the day boundary for the per-pair daily thank-you limit, derived
+// with the same Intl helpers as the pot's calendar week so no fixed
+// UTC offset is assumed.
+function calendarDayStartMs(nowMs: number): number {
+  const dtf = new Intl.DateTimeFormat("en-US", {
+    timeZone: POT_TIME_ZONE,
+    year: "numeric",
+    month: "numeric",
+    day: "numeric",
+  });
+  const parts = dtf.formatToParts(new Date(nowMs));
+  const get = (type: string): number =>
+    Number(parts.find((p) => p.type === type)?.value ?? "0");
+  return wallMidnightToUtcMs(POT_TIME_ZONE, get("year"), get("month"), get("day"));
+}
+// Weekly Kindness Pot — the single place the pot size lives. Change
+// this one constant and the split, the prizes, and the card all
+// follow. The pot is display only: the app never custodies money;
+// the owner pays the winners manually with the existing tip feature.
+export const WEEKLY_KINDNESS_POT_USDC = 10;
+const WEEKLY_KINDNESS_POT_SPLIT = [0.5, 0.3, 0.2] as const;
+// Weekly Kindness Pot start — the competition officially starts
+// Monday, Dec 21, 2026 at 00:00 Asia/Almaty
+// (2026-12-20T19:00:00.000Z). Credits received before this instant
+// never count toward the pot — including the whole Dec 14–20 week —
+// even though they still count for scores, standings, Kindness
+// paid, and Most Thanked. Before this start the pot card shows the
+// pot amount, the 50/30/20 split, and "Starts Monday, Dec 21" with
+// no leaders and no prizes. From this instant onward the normal
+// calendar-week logic applies exactly as before: each Monday
+// 00:00 Asia/Almaty opens a new pot week, winners picked Sunday
+// night.
+export const WEEKLY_KINDNESS_POT_START_MS = wallMidnightToUtcMs(
+  POT_TIME_ZONE,
+  2026,
+  12,
+  21,
+);
+export const WEEKLY_KINDNESS_POT_START_LABEL = "Monday, Dec 21";
+export const WEEKLY_KINDNESS_POT_STARTS_LABEL = "Starts Monday, Dec 21";
+// Weekly Kindness Pot escrow start — from Monday, Dec 28, 2026
+// (00:00 Asia/Almaty = 2026-12-27T19:00:00.000Z) the pot is the
+// on-chain KindnessPot escrow: anyone can contribute USDC to the
+// current week's bucket and the owner finalizes each week on-chain.
+// Week 1 (Dec 21–27) stays Ben-funded and paid manually, exactly as
+// announced. Computed with the same Intl wall-midnight helper as the
+// pot start, so the two gates can never disagree about the calendar.
+// The client applies this gate together with its contract-address
+// constant: while the address is empty, none of the escrow UI shows
+// and the pot behaves exactly as it did before the escrow existed.
+export const WEEKLY_KINDNESS_POT_ESCROW_START_MS = wallMidnightToUtcMs(
+  POT_TIME_ZONE,
+  2026,
+  12,
+  28,
+);
+// The pot owner's Farcaster fid (@bhammond). The KindnessPot
+// contract's owner is his wallet (0x222f…3969, his verified Farcaster
+// wallet); markPotFinalized accepts calls only from this fid.
+const POT_OWNER_FID = 3354673;
+const DUPLICATE_WINDOW_MS = 15 * 60 * 1000;
+const RATE_LIMIT_PER_HOUR = 20;
+const PAIR_LIMIT_PER_DAY = 5;
+
+// ---------- identity ----------
+
+const HANDLE_PATTERN = /^[A-Za-z0-9._-]+$/;
+
+// What a write carries to prove who is calling: a Farcaster Quick Auth
+// JWT from the mini app SDK, and nothing else. There is deliberately no
+// fid / username / displayName field for the giver: those are derived
+// server-side from the verified token.
+const authShape = z.object({
+  token: z.string().trim().min(1).max(4096),
+});
+
+type CallerIdentity = {
+  fid: number;
+  username: string | null;
+  displayName: string | null;
+  pfpUrl: string | null;
+  // The giver's own verified Ethereum addresses, from the same
+  // profile lookup — used to block a tip sent to the giver's own
+  // wallet even when the address was auto-filled or pasted.
+  verifiedEthAddresses: string[];
+};
+
+// ----- Quick Auth verification (same pattern as NS Reviews / NS Predictions) --
+// The token is a JWT issued by https://auth.farcaster.xyz, signed RS256.
+// We fetch Farcaster's JWKS (cached for an hour; a kid miss forces one
+// refetch for key rotation), check alg / iss / aud / exp, verify the
+// signature with WebCrypto, and return the fid from the `sub` claim.
+
+const QA_ISSUER = "https://auth.farcaster.xyz";
+const QA_JWKS_URL = `${QA_ISSUER}/.well-known/jwks.json`;
+// Quick Auth tokens are scoped to the app domain in the `aud` claim.
+// Production pins the audience to ns-kindness-credits.vercel.app: a
+// token minted for any other domain is rejected, even when its issuer,
+// expiry, and signature are otherwise valid.
+const QA_AUDIENCE = "ns-kindness-credits.vercel.app";
+type Jwk = { kid?: string; kty: string; n?: string; e?: string };
+let jwksCache: { keys: Jwk[]; fetchedAt: number } | null = null;
+const JWKS_TTL_MS = 60 * 60 * 1000;
+
+async function fetchJwks(force: boolean): Promise<Jwk[] | null> {
+  if (!force && jwksCache && Date.now() - jwksCache.fetchedAt < JWKS_TTL_MS) {
+    return jwksCache.keys;
+  }
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), 3000);
+  try {
+    const res = await fetch(QA_JWKS_URL, { signal: ctrl.signal });
+    if (!res.ok) return jwksCache?.keys ?? null;
+    const data = (await res.json()) as { keys?: Jwk[] };
+    if (Array.isArray(data.keys) && data.keys.length > 0) {
+      jwksCache = { keys: data.keys, fetchedAt: Date.now() };
+      return jwksCache.keys;
+    }
+    return jwksCache?.keys ?? null;
+  } catch {
+    return jwksCache?.keys ?? null;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+function b64urlBytes(part: string): Uint8Array {
+  const bin = atob(part.replace(/-/g, "+").replace(/_/g, "/"));
+  const bytes = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+  return bytes;
+}
+
+function b64urlJson(part: string): Record<string, unknown> | null {
+  try {
+    const text = new TextDecoder().decode(b64urlBytes(part));
+    const parsed: unknown = JSON.parse(text);
+    return typeof parsed === "object" && parsed !== null ? (parsed as Record<string, unknown>) : null;
+  } catch {
+    return null;
+  }
+}
+
+// Returns the verified fid from a Quick Auth token, or null when the token
+// is malformed, expired, wrong-issuer, or badly signed.
+async function verifyQuickAuthToken(token: string): Promise<number | null> {
+  const parts = token.split(".");
+  if (parts.length !== 3) return null;
+  const [headerPart, payloadPart, signaturePart] = parts as [string, string, string];
+  const header = b64urlJson(headerPart);
+  const payload = b64urlJson(payloadPart);
+  if (!header || !payload) return null;
+  if (header.alg !== "RS256") return null;
+  if (payload.iss !== QA_ISSUER) return null;
+  if (payload.aud !== QA_AUDIENCE) return null;
+  const nowSec = Math.floor(Date.now() / 1000);
+  if (typeof payload.exp !== "number" || payload.exp <= nowSec) return null;
+  if (typeof payload.iat === "number" && payload.iat > nowSec + 300) return null;
+  const fid = Number(payload.sub);
+  if (!Number.isInteger(fid) || fid <= 0) return null;
+
+  let keys = await fetchJwks(false);
+  if (!keys) return null;
+  const kid = typeof header.kid === "string" ? header.kid : null;
+  let jwk = keys.find((k) => !kid || k.kid === kid);
+  if (!jwk && kid) {
+    keys = await fetchJwks(true);
+    if (!keys) return null;
+    jwk = keys.find((k) => k.kid === kid);
+  }
+  if (!jwk && !kid && keys.length === 1) jwk = keys[0];
+  if (!jwk || jwk.kty !== "RSA" || !jwk.n || !jwk.e) return null;
+
+  try {
+    const key = await crypto.subtle.importKey(
+      "jwk",
+      { kty: jwk.kty, n: jwk.n, e: jwk.e },
+      { name: "RSASSA-PKCS1-v1_5", hash: "SHA-256" },
+      false,
+      ["verify"],
+    );
+    const ok = await crypto.subtle.verify(
+      "RSASSA-PKCS1-v1_5",
+      key,
+      b64urlBytes(signaturePart),
+      new TextEncoder().encode(`${headerPart}.${payloadPart}`),
+    );
+    return ok ? fid : null;
+  } catch {
+    return null;
+  }
+}
+
+type FarcasterProfile = {
+  fid: number;
+  username: string | null;
+  displayName: string | null;
+  pfpUrl: string | null;
+  // Ethereum addresses this account has verified on Farcaster
+  // (Warpcast `extras.ethWallets`), in the order Warpcast reports
+  // them — the first entry is the one the tip form pre-fills. Empty
+  // when the account has no verified Ethereum wallet.
+  verifiedEthAddresses: string[];
+};
+
+const ETH_ADDRESS_PATTERN = /^0x[0-9a-fA-F]{40}$/;
+
+// Keeps only well-formed Ethereum addresses from a Warpcast payload,
+// de-duplicated case-insensitively, order preserved.
+function sanitizeEthAddresses(raw: unknown): string[] {
+  if (!Array.isArray(raw)) return [];
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const value of raw) {
+    if (typeof value !== "string" || !ETH_ADDRESS_PATTERN.test(value)) continue;
+    const key = value.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(value);
+    if (out.length >= 10) break;
+  }
+  return out;
+}
+
+// Resolves the public profile for a fid from Warpcast's public
+// user-by-fid endpoint. Returns null only when the account doesn't
+// exist (404); on a network failure returns a fid-only profile so a
+// verified write never hangs or dies on the lookup (the row is
+// labelled "Farcaster member #<fid>" until a later write resolves
+// the name).
+async function resolveProfile(fid: number): Promise<FarcasterProfile | null> {
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), 2500);
+  try {
+    const res = await fetch(`https://api.warpcast.com/v2/user-by-fid?fid=${fid}`, {
+      headers: { accept: "application/json" },
+      signal: ctrl.signal,
+    });
+    if (res.status === 404) return null;
+    if (!res.ok)
+      return { fid, username: null, displayName: null, pfpUrl: null, verifiedEthAddresses: [] };
+    const data = (await res.json()) as {
+      result?: {
+        user?: {
+          username?: unknown;
+          displayName?: unknown;
+          pfp?: { url?: unknown };
+        };
+        extras?: { ethWallets?: unknown };
+      };
+    };
+    const user = data.result?.user;
+    if (!user) return null;
+    const username =
+      typeof user.username === "string" && HANDLE_PATTERN.test(user.username) ? user.username : null;
+    const displayName =
+      typeof user.displayName === "string" && user.displayName.trim()
+        ? user.displayName.trim().slice(0, 80)
+        : null;
+    const pfpUrl =
+      typeof user.pfp?.url === "string" && user.pfp.url.startsWith("https://")
+        ? user.pfp.url.slice(0, 500)
+        : null;
+    const verifiedEthAddresses = sanitizeEthAddresses(data.result?.extras?.ethWallets);
+    return { fid, username, displayName, pfpUrl, verifiedEthAddresses };
+  } catch {
+    return { fid, username: null, displayName: null, pfpUrl: null, verifiedEthAddresses: [] };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+// Turns a write's auth payload into a caller identity. The token is the
+// only way in: a token that fails verification is a hard rejection.
+async function resolveCaller(auth: z.infer<typeof authShape>): Promise<CallerIdentity> {
+  const fid = await verifyQuickAuthToken(auth.token);
+  if (fid === null) {
+    throw new Error(
+      "That Farcaster sign-in couldn't be verified. Reopen the app inside Farcaster and try again.",
+    );
+  }
+  const profile = await resolveProfile(fid);
+  return {
+    fid,
+    username: profile?.username ?? null,
+    displayName: profile?.displayName ?? null,
+    pfpUrl: profile?.pfpUrl ?? null,
+    verifiedEthAddresses: profile?.verifiedEthAddresses ?? [],
+  };
+}
+
+// ---------- board computation ----------
+
+type CreditRow = typeof schema.credits.$inferSelect;
+
+function giverKey(row: CreditRow): string {
+  // Every writable row carries a verified giver fid. The legacy branch
+  // only aggregates rows written before the production hardening (none
+  // exist on the production board, which starts empty).
+  return row.giverFid !== null
+    ? `fid:${row.giverFid}`
+    : `legacy:${(row.giverUsername ?? "").toLowerCase()}`;
+}
+
+const creditShape = z.object({
+  id: z.number(),
+  kind: z.enum(["credit", "tip", "pot"]),
+  giverFid: z.number().nullable(),
+  giverUsername: z.string().nullable(),
+  giverDisplayName: z.string().nullable(),
+  giverPfpUrl: z.string().nullable(),
+  giverVerified: z.boolean(),
+  recipientFid: z.number(),
+  recipientUsername: z.string().nullable(),
+  recipientDisplayName: z.string().nullable(),
+  recipientPfpUrl: z.string().nullable(),
+  category: z.string(),
+  note: z.string(),
+  txHash: z.string().nullable(),
+  tipToken: z.string().nullable(),
+  tipAmount: z.string().nullable(),
+  tipAddress: z.string().nullable(),
+  createdAt: z.string(),
+});
+
+const personShape = z.object({
+  key: z.string(),
+  fid: z.number().nullable(),
+  username: z.string().nullable(),
+  displayName: z.string().nullable(),
+  pfpUrl: z.string().nullable(),
+  verified: z.boolean(),
+  received: z.number(),
+  given: z.number(),
+  receivedThisWeek: z.number(),
+  givenThisWeek: z.number(),
+  score: z.number(),
+  // Real money this person has tipped through the app, per asset, as
+  // exact decimal strings ("0" when they have never tipped that
+  // asset). Summed from the recorded tip rows — never converted.
+  tippedEth: z.string(),
+  tippedUsdc: z.string(),
+});
+
+// One Weekly Kindness Pot leader: a person, how many credits they
+// received inside the pot week, the prize that rank pays from the
+// Ben-funded 10 USDC (the client recomputes prizes from the live
+// on-chain pot total in escrow mode), and when they received their
+// first credit of the week (the tie-breaker).
+const potLeaderShape = z.object({
+  key: z.string(),
+  fid: z.number().nullable(),
+  username: z.string().nullable(),
+  displayName: z.string().nullable(),
+  pfpUrl: z.string().nullable(),
+  receivedCount: z.number(),
+  prizeUsdc: z.number(),
+  earliestReceivedAt: z.string(),
+});
+
+const boardResponse = z.object({
+  credits: z.array(creditShape),
+  standings: z.array(personShape),
+  mostThankedThisWeek: z.array(
+    z.object({
+      key: z.string(),
+      fid: z.number().nullable(),
+      username: z.string().nullable(),
+      displayName: z.string().nullable(),
+      pfpUrl: z.string().nullable(),
+      count: z.number(),
+    }),
+  ),
+  totalCredits: z.number(),
+  // Community "kindness paid": the real money tipped through the app,
+  // summed per asset from the recorded tip rows. Amounts stay as exact
+  // decimal strings in their own asset — ETH and USDC are never merged
+  // or converted to a USD figure. tipCount counts tip credits only.
+  kindnessPaid: z.object({
+    tipCount: z.number(),
+    ethTotal: z.string(),
+    usdcTotal: z.string(),
+  }),
+  // Weekly Kindness Pot: ranked by credits RECEIVED in the current
+  // calendar week — Monday 00:00 through Sunday 23:59, Asia/Almaty —
+  // never by giving and never by total score. (mostThankedThisWeek
+  // above keeps its own trailing-7-day window; the two windows are
+  // deliberately different.) Tip credits received count the same as
+  // regular credits received (both are rows in the credits table).
+  // Ties are ordered by who received their credits earliest in the
+  // week (earliestReceivedAt ascending). weekStart / weekEnd are the
+  // week's boundary instants and weekLabel its short date range
+  // (e.g. "Dec 14–20") for the card. Before
+  // WEEKLY_KINDNESS_POT_START_MS (Monday, Dec 21, 2026, 00:00
+  // Asia/Almaty) hasStarted is false, startsAt / startLabel name
+  // that start, weekStart / weekEnd / weekLabel describe the first
+  // pot week (Dec 21–27), and leaders is always empty — no leaders
+  // and no prizes yet, and no credit received before the start
+  // ever counts toward the pot.
+  // Escrow fields (week 2 onward): weekId is the current pot week's
+  // Monday 00:00 Asia/Almaty as a unix timestamp in SECONDS — the
+  // KindnessPot contract's weekId for this week. contributions are
+  // the recorded on-chain contributions to THIS week's bucket (kind
+  // "pot" rows), newest first; they never count as credits.
+  // escrowStartsAt is the week-2 gate instant (Monday, Dec 28, 2026,
+  // 00:00 Asia/Almaty). lastWeek describes the previous calendar
+  // week once it was an escrow week (its start on/after the escrow
+  // start): its top 3 by the same ranking, and its finalization
+  // record when the owner has finalized it on-chain — null before
+  // the first escrow week has ended.
+  kindnessPot: z.object({
+    totalUsdc: z.number(),
+    prizesUsdc: z.array(z.number()),
+    weekStart: z.string(),
+    weekEnd: z.string(),
+    weekLabel: z.string(),
+    weekId: z.number(),
+    hasStarted: z.boolean(),
+    startsAt: z.string(),
+    startLabel: z.string(),
+    escrowStartsAt: z.string(),
+    leaders: z.array(potLeaderShape),
+    contributions: z.array(
+      z.object({
+        id: z.number(),
+        fid: z.number(),
+        username: z.string().nullable(),
+        displayName: z.string().nullable(),
+        pfpUrl: z.string().nullable(),
+        amountUsdc: z.string(),
+        txHash: z.string().nullable(),
+        createdAt: z.string(),
+      }),
+    ),
+    lastWeek: z
+      .object({
+        weekStart: z.string(),
+        weekEnd: z.string(),
+        weekLabel: z.string(),
+        weekId: z.number(),
+        leaders: z.array(potLeaderShape),
+        finalized: z
+          .object({
+            txHash: z.string(),
+            finalizedAt: z.string(),
+            winners: z.array(
+              z.object({
+                fid: z.number(),
+                username: z.string().nullable(),
+                address: z.string(),
+                amountUsdc: z.string(),
+              }),
+            ),
+          })
+          .nullable(),
+      })
+      .nullable(),
+  }),
+});
+
+type Person = z.infer<typeof personShape>;
+
+function personFrom(
+  map: Map<string, Person>,
+  key: string,
+  seed: Omit<
+    Person,
+    "received" | "given" | "receivedThisWeek" | "givenThisWeek" | "score" | "tippedEth" | "tippedUsdc"
+  >,
+): Person {
+  const existing = map.get(key);
+  if (existing) {
+    // Keep the freshest non-null profile snapshot for the person.
+    if (seed.displayName) existing.displayName = seed.displayName;
+    if (seed.username) existing.username = seed.username;
+    if (seed.pfpUrl) existing.pfpUrl = seed.pfpUrl;
+    if (seed.fid !== null) existing.fid = seed.fid;
+    existing.verified = existing.verified || seed.verified;
+    return existing;
+  }
+  const person: Person = {
+    ...seed,
+    received: 0,
+    given: 0,
+    receivedThisWeek: 0,
+    givenThisWeek: 0,
+    score: 1000,
+    tippedEth: "0",
+    tippedUsdc: "0",
+  };
+  map.set(key, person);
+  return person;
+}
+
+// ---------- tip totals (exact decimal arithmetic) ----------
+//
+// Tip amounts are stored as decimal strings ("5", "0.005"). Summing
+// them with floats would produce dust (0.1 + 0.2 ≠ 0.3), so totals are
+// accumulated as BigInt units at 10^-18 scale — finer than either
+// asset's on-chain precision (ETH 18, USDC 6) — and formatted back to
+// a plain decimal string with trailing zeros trimmed. A malformed
+// stored amount contributes nothing (recordTip's request schema only
+// accepts ^\d+(\.\d+)?$, so this is defence in depth).
+
+const TIP_SCALE = 10n ** 18n;
+
+function addTipAmount(totalUnits: bigint, amount: string): bigint {
+  const match = /^(\d+)(?:\.(\d+))?$/.exec(amount.trim());
+  if (!match) return totalUnits;
+  const whole = BigInt(match[1] ?? "0");
+  const fracDigits = (match[2] ?? "").slice(0, 18).padEnd(18, "0");
+  return totalUnits + whole * TIP_SCALE + BigInt(fracDigits);
+}
+
+function formatTipUnits(units: bigint): string {
+  const whole = units / TIP_SCALE;
+  const frac = units % TIP_SCALE;
+  if (frac === 0n) return whole.toString();
+  const fracStr = frac.toString().padStart(18, "0").replace(/0+$/, "");
+  return `${whole.toString()}.${fracStr}`;
+}
+
+// ---------- user search (recipient picker) ----------
+
+const searchCache = new Map<string, { at: number; users: FarcasterProfile[] }>();
+const SEARCH_CACHE_TTL_MS = 60_000;
+
+async function searchFarcasterUsers(query: string): Promise<FarcasterProfile[]> {
+  const key = query.toLowerCase();
+  const cached = searchCache.get(key);
+  if (cached && Date.now() - cached.at < SEARCH_CACHE_TTL_MS) return cached.users;
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), 4000);
+  try {
+    const res = await fetch(
+      `https://client.warpcast.com/v2/search-users?q=${encodeURIComponent(query)}&limit=8`,
+      { headers: { accept: "application/json" }, signal: ctrl.signal },
+    );
+    if (!res.ok) return cached?.users ?? [];
+    const data = (await res.json()) as {
+      result?: {
+        users?: {
+          fid?: unknown;
+          username?: unknown;
+          displayName?: unknown;
+          pfp?: { url?: unknown };
+        }[];
+      };
+    };
+    const users: FarcasterProfile[] = [];
+    for (const u of data.result?.users ?? []) {
+      if (typeof u.fid !== "number" || !Number.isInteger(u.fid) || u.fid <= 0) continue;
+      users.push({
+        fid: u.fid,
+        username:
+          typeof u.username === "string" && HANDLE_PATTERN.test(u.username) ? u.username : null,
+        displayName:
+          typeof u.displayName === "string" && u.displayName.trim()
+            ? u.displayName.trim().slice(0, 80)
+            : null,
+        pfpUrl:
+          typeof u.pfp?.url === "string" && u.pfp.url.startsWith("https://")
+            ? u.pfp.url.slice(0, 500)
+            : null,
+        // The search payload carries no wallet data; verified
+        // addresses are fetched per picked recipient via
+        // getRecipientWallets (the user-by-fid lookup).
+        verifiedEthAddresses: [],
+      });
+    }
+    if (searchCache.size > 100) searchCache.clear();
+    searchCache.set(key, { at: Date.now(), users });
+    return users;
+  } catch {
+    return cached?.users ?? [];
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+// ---------- shared write guards ----------
+
+function isSameGiver(row: CreditRow, caller: CallerIdentity): boolean {
+  return row.giverFid === caller.fid;
+}
+
+function assertNotSelf(caller: CallerIdentity, recipient: FarcasterProfile): void {
+  if (recipient.fid === caller.fid) {
+    throw new Error("Nice try — you can't thank yourself. That's the one rule.");
+  }
+}
+
+const writeResponse = z.object({ creditId: z.number(), duplicate: z.boolean() });
+
+// ---------- verified tip backfill ----------
+//
+// Two tips the owner sent on Base on Dec 14, 2026 that confirmed
+// on-chain but were never recorded: the recordTip call after the
+// wallet confirmation never landed, and the app's pending-record
+// recovery state at the time lived only in component state, so
+// closing the app lost it. The transfers are verified on-chain
+// (hashes below, supplied by the owner with the bug report), so the
+// rows are backfilled here — once. The backfill is keyed by
+// transaction hash and guarded by the same one-tip-per-hash rule as
+// recordTip (plus the unique index on tx_hash), so re-running it is
+// a no-op. Rows are built exactly like recordTip rows: profiles
+// resolved server-side from the fids, category "tip", and the score
+// effect comes from the board computation itself (a tip credit
+// counts +50 received / +20 given, like any credit). created_at is
+// the real on-chain time of each transfer, not the backfill time.
+const VERIFIED_TIP_BACKFILL = [
+  {
+    giverFid: 3354673,
+    giverUsernameFallback: "bhammond",
+    recipientFid: 1087870,
+    recipientUsernameFallback: "warfield",
+    token: "USDC",
+    amount: "1",
+    toAddress: "0x9a2A98E4b97eF6fD464cC3ab793D202B19388311",
+    txHash: "0x828e54ac362f09eae0042a8c321c3af0600359d2d7111fe2c01c59ebb02ff697",
+    createdAt: "2026-12-14T11:51:00.000Z",
+  },
+  {
+    giverFid: 3354673,
+    giverUsernameFallback: "bhammond",
+    recipientFid: 1104294,
+    recipientUsernameFallback: "itsfranco",
+    token: "USDC",
+    amount: "1",
+    toAddress: "0xB5C4fcB47E4243923a5B87548757F5DaF1e7211C",
+    txHash: "0x479335b2f717ea6c10d2c0d174bed2a7e38315e9264ff12eaa88a229d09ae610",
+    createdAt: "2026-12-14T12:12:00.000Z",
+  },
+] as const;
+
+const backfillResponse = z.object({
+  inserted: z.number(),
+  alreadyPresent: z.number(),
+  creditIds: z.array(z.number()),
+});
+
+// Inserts any missing VERIFIED_TIP_BACKFILL rows. Idempotent: a tip
+// whose hash is already on the board (recorded by recordTip or by an
+// earlier backfill run) is skipped and reported as already present.
+async function runVerifiedTipBackfill(
+  ctx: Ctx,
+): Promise<z.infer<typeof backfillResponse>> {
+  const db = ctx.db<typeof schema>();
+  const existing = await db.select().from(schema.credits);
+  const presentHashes = new Set(
+    existing
+      .map((row) => row.txHash?.toLowerCase())
+      .filter((h): h is string => typeof h === "string"),
+  );
+  const giverProfile = await resolveProfile(VERIFIED_TIP_BACKFILL[0].giverFid);
+  const giver = {
+    fid: VERIFIED_TIP_BACKFILL[0].giverFid,
+    username: giverProfile?.username ?? VERIFIED_TIP_BACKFILL[0].giverUsernameFallback,
+    displayName: giverProfile?.displayName ?? null,
+    pfpUrl: giverProfile?.pfpUrl ?? null,
+  };
+  let inserted = 0;
+  let alreadyPresent = 0;
+  const creditIds: number[] = [];
+  for (const entry of VERIFIED_TIP_BACKFILL) {
+    if (presentHashes.has(entry.txHash.toLowerCase())) {
+      alreadyPresent += 1;
+      continue;
+    }
+    const recipientProfile = await resolveProfile(entry.recipientFid);
+    const recipient = {
+      fid: entry.recipientFid,
+      username: recipientProfile?.username ?? entry.recipientUsernameFallback,
+      displayName: recipientProfile?.displayName ?? null,
+      pfpUrl: recipientProfile?.pfpUrl ?? null,
+    };
+    const [row] = await db
+      .insert(schema.credits)
+      .values({
+        kind: "tip",
+        giverFid: giver.fid,
+        giverUsername: giver.username,
+        giverDisplayName: giver.displayName,
+        giverPfpUrl: giver.pfpUrl,
+        giverVerified: true,
+        recipientFid: recipient.fid,
+        recipientUsername: recipient.username,
+        recipientDisplayName: recipient.displayName,
+        recipientPfpUrl: recipient.pfpUrl,
+        category: "tip",
+        note: "",
+        txHash: entry.txHash.toLowerCase(),
+        tipToken: entry.token,
+        tipAmount: entry.amount,
+        tipAddress: entry.toAddress,
+        createdAt: new Date(entry.createdAt),
+      })
+      .returning();
+    if (row) {
+      inserted += 1;
+      creditIds.push(row.id);
+      presentHashes.add(entry.txHash.toLowerCase());
+    }
+  }
+  if (inserted > 0) ctx.invalidateQueries();
+  return { inserted, alreadyPresent, creditIds };
+}
+
+// ---------- notifications ----------
+
+const APP_HOME_URL = "https://ns-kindness-credits.vercel.app/";
+const NOTIFICATION_TITLE = "You got a kindness credit";
+
+// The only host a notification URL may point at: Farcaster's own
+// notification endpoint (the mini app specification's
+// notificationDetails example is https://api.farcaster.xyz/v1/frame-
+// notifications). Enforced when a token is stored AND again before
+// every send, so no stored row — however it got there — can make the
+// server POST a member's notification to any other host.
+const NOTIFICATION_URL_HOST = "api.farcaster.xyz";
+
+function isNotificationUrl(raw: string): boolean {
+  try {
+    const url = new URL(raw);
+    return url.protocol === "https:" && url.hostname === NOTIFICATION_URL_HOST;
+  } catch {
+    return false;
+  }
+}
+
+const CATEGORY_LABELS: Record<string, string> = {
+  helped: "Helped out",
+  intro: "Great intro",
+  generous: "Generous",
+  fixed: "Fixed it",
+  gear: "Lent gear",
+  knowledge: "Shared knowledge",
+  fed: "Fed me",
+  day: "Made my day",
+  // Retired categories: no longer accepted for new credits, but their
+  // labels stay so anything that still references them reads as it
+  // was written.
+  shift: "Covered a shift",
+  ontime: "On time",
+  tip: "On-chain tip",
+  pot: "Pot contribution",
+};
+
+// The notification body names the giver and the category, with the
+// note appended only when there is one — e.g.
+// "@bhammond thanked you · Generous — 'Brought me dark chocolate from
+// Georgia'". The spec caps the body at 128 characters, so a long note
+// is trimmed to fit.
+function notificationBody(
+  giver: { username: string | null; displayName: string | null },
+  category: string,
+  note: string,
+): string {
+  const giverLabel = giver.username
+    ? `@${giver.username}`
+    : (giver.displayName ?? "Someone");
+  const label = CATEGORY_LABELS[category] ?? "Kindness";
+  let body = `${giverLabel} thanked you · ${label}`;
+  const trimmed = note.trim();
+  if (trimmed) body += ` — '${trimmed}'`;
+  return body.length > 128 ? `${body.slice(0, 127)}…` : body;
+}
+
+// Sends the recipient one mini app notification for a credit that has
+// already been written. Fire-and-forget by contract: every failure —
+// no stored token, a network error, a non-200, a malformed response —
+// is swallowed so the credit itself can never fail because of it. The
+// one state change it may make: when the notification endpoint lists
+// the token under `invalidTokens`, the stored token is deleted (the
+// spec says it will never work again); `rateLimitedTokens` keeps the
+// token untouched.
+async function sendCreditNotification(
+  ctx: Ctx,
+  args: {
+    creditId: number;
+    recipientFid: number;
+    giver: { username: string | null; displayName: string | null };
+    category: string;
+    note: string;
+  },
+): Promise<void> {
+  try {
+    const db = ctx.db<typeof schema>();
+    const [stored] = await db
+      .select()
+      .from(schema.notificationTokens)
+      .where(eq(schema.notificationTokens.fid, args.recipientFid));
+    if (!stored) return;
+    if (!isNotificationUrl(stored.notificationUrl)) {
+      // Defence in depth: a stored row whose URL is not Farcaster's
+      // notification endpoint is never sent to — drop it instead.
+      await db
+        .delete(schema.notificationTokens)
+        .where(eq(schema.notificationTokens.fid, args.recipientFid));
+      return;
+    }
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), 4000);
+    try {
+      const res = await fetch(stored.notificationUrl, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        signal: ctrl.signal,
+        body: JSON.stringify({
+          notificationId: `kindness-credit-${args.creditId}`,
+          title: NOTIFICATION_TITLE,
+          body: notificationBody(args.giver, args.category, args.note),
+          targetUrl: APP_HOME_URL,
+          tokens: [stored.token],
+        }),
+      });
+      if (!res.ok) return;
+      const data = (await res.json().catch(() => null)) as {
+        result?: { invalidTokens?: unknown };
+        invalidTokens?: unknown;
+      } | null;
+      const invalid = data?.result?.invalidTokens ?? data?.invalidTokens;
+      if (Array.isArray(invalid) && invalid.includes(stored.token)) {
+        await db
+          .delete(schema.notificationTokens)
+          .where(eq(schema.notificationTokens.fid, args.recipientFid));
+      }
+    } finally {
+      clearTimeout(timer);
+    }
+  } catch {
+    // A notification must never fail the credit it celebrates.
+  }
+}
+
+const webhookEventShape = z.object({
+  // JSON Farcaster Signature envelope, as Farcaster clients POST it.
+  // This is the ONLY accepted shape: the plain decoded form is not
+  // accepted, so an event can only arrive the way a real client
+  // sends it.
+  header: z.string().trim().max(4096).optional(),
+  payload: z.string().trim().max(16384).optional(),
+  signature: z.string().trim().max(4096).optional(),
+});
+
+const webhookResponse = z.object({ ok: z.literal(true) });
+
+// Applies one decoded webhook event to the token store. Returns
+// nothing; unknown events and adds without notificationDetails are
+// valid no-ops (a member can add the app with notifications off).
+async function applyWebhookEvent(
+  ctx: Ctx,
+  fid: number,
+  event: string,
+  details: { token: string; url: string } | undefined,
+): Promise<void> {
+  const db = ctx.db<typeof schema>();
+  if (event === "miniapp_added" || event === "frame_added" || event === "notifications_enabled") {
+    // The URL pin is the trust boundary (see NOTIFICATION_URL_HOST):
+    // details pointing anywhere but Farcaster's own notification
+    // endpoint are dropped, token and all.
+    if (!details || !isNotificationUrl(details.url)) return;
+    await db
+      .insert(schema.notificationTokens)
+      .values({ fid, token: details.token, notificationUrl: details.url, updatedAt: new Date() })
+      .onConflictDoUpdate({
+        target: schema.notificationTokens.fid,
+        set: { token: details.token, notificationUrl: details.url, updatedAt: new Date() },
+      });
+    return;
+  }
+  if (
+    event === "notifications_disabled" ||
+    event === "miniapp_removed" ||
+    event === "frame_removed"
+  ) {
+    await db
+      .delete(schema.notificationTokens)
+      .where(eq(schema.notificationTokens.fid, fid));
+  }
+}
+
+export const Actions = {
+  getBoard: defineAction({
+    description:
+      "Returns the shared NS Kindness Credits board: the newest credits for the public feed, the Social Credit Standings computed from every credit ever given, the most-thanked members of the last 7 days, the community 'kindness paid' totals — the real ETH and USDC tipped through the app, summed per asset from the recorded tip rows (never converted between assets), plus each person's own tipped totals in the standings, and the Weekly Kindness Pot leaders — the top 3 by credits received in the current calendar week (Monday 00:00 through Sunday 23:59, Asia/Almaty; tips received count the same as regular credits), ties broken by earliest received in that week, with the week's start/end instants and date-range label, plus the pot total and 50/30/20 prizes derived from WEEKLY_KINDNESS_POT_USDC. The pot competition starts at WEEKLY_KINDNESS_POT_START_MS (Monday, Dec 21, 2026, 00:00 Asia/Almaty): before that instant hasStarted is false and leaders is empty (credits before the start never count, including the Dec 14–20 week), and from that instant onward the calendar-week logic applies as described. The pot payload also carries the escrow fields: weekId (the current week's Monday 00:00 Asia/Almaty in unix seconds — the KindnessPot contract's weekId), escrowStartsAt (the week-2 gate, Monday Dec 28, 2026 00:00 Asia/Almaty), contributions (this week's recorded on-chain pot contributions — kind 'pot' rows, which are excluded from the feed, standings, scores, and Kindness paid), and lastWeek (the previous calendar week once it was an escrow week: its top 3 by the same ranking plus its finalization record when the owner has finalized it on-chain, otherwise null). Starts empty — there is no sample data.",
+    request: z.object({}),
+    response: boardResponse,
+    async handler(ctx): Promise<z.infer<typeof boardResponse>> {
+      const db = ctx.db<typeof schema>();
+      const rows = await db.select().from(schema.credits).orderBy(desc(schema.credits.createdAt));
+      const now = Date.now();
+      const weekStart = now - WEEK_MS;
+      // The pot's calendar week (Mon 00:00 – Sun 23:59, Asia/Almaty),
+      // computed separately from the trailing-7-day window above,
+      // which only "Most Thanked this week" uses. Before
+      // WEEKLY_KINDNESS_POT_START_MS the pot has not started: the
+      // card describes the first pot week (the week containing the
+      // start, Dec 21–27) and no credit counts toward it yet.
+      const potHasStarted = now >= WEEKLY_KINDNESS_POT_START_MS;
+      const potWeek = potHasStarted
+        ? calendarWeekRange(now)
+        : calendarWeekRange(WEEKLY_KINDNESS_POT_START_MS);
+      const potEffectiveStartMs = Math.max(
+        potWeek.startMs,
+        WEEKLY_KINDNESS_POT_START_MS,
+      );
+      // The previous calendar week, for the escrow finalize flow:
+      // the week that has just ended is the one containing the
+      // instant just before this week's Monday. It only becomes a
+      // finalizable escrow week when its own start is on/after the
+      // escrow start (week 1, Dec 21–27, was manual — it is never
+      // surfaced as lastWeek).
+      const prevPotWeek = calendarWeekRange(potWeek.startMs - 1);
+      const prevPotEffectiveStartMs = Math.max(
+        prevPotWeek.startMs,
+        WEEKLY_KINDNESS_POT_START_MS,
+      );
+      const prevWeekIsEscrowWeek =
+        potHasStarted && prevPotWeek.startMs >= WEEKLY_KINDNESS_POT_ESCROW_START_MS;
+
+      const people = new Map<string, Person>();
+      // Pot standings for the calendar week only: how many credits
+      // each person received inside it, and the earliest of those —
+      // the pot's tie-breaker (who was thanked first in the week
+      // ranks ahead).
+      const potReceivedCount = new Map<string, number>();
+      const potEarliestReceived = new Map<string, number>();
+      // The same pair of maps for the previous week (escrow
+      // finalize): who would win the week that just ended.
+      const prevPotReceivedCount = new Map<string, number>();
+      const prevPotEarliestReceived = new Map<string, number>();
+      // Recorded escrow contributions (kind "pot" rows) are not
+      // credits: they are collected here and returned separately,
+      // never aggregated into people, scores, or totals.
+      const potContributionRows: CreditRow[] = [];
+      // Tip totals in BigInt units, per giver and for the whole board.
+      const tippedUnits = new Map<string, { eth: bigint; usdc: bigint }>();
+      let communityEth = 0n;
+      let communityUsdc = 0n;
+      let tipCount = 0;
+      for (const row of rows) {
+        if (row.kind === "pot") {
+          potContributionRows.push(row);
+          continue;
+        }
+        const ts = row.createdAt.getTime();
+        const thisWeek = ts >= weekStart;
+        const gKey = giverKey(row);
+        const giver = personFrom(people, gKey, {
+          key: gKey,
+          fid: row.giverFid,
+          username: row.giverUsername,
+          displayName: row.giverDisplayName,
+          pfpUrl: row.giverPfpUrl,
+          verified: row.giverVerified,
+        });
+        giver.given += 1;
+        if (thisWeek) giver.givenThisWeek += 1;
+        if (row.kind === "tip" && row.tipAmount && row.tipToken) {
+          tipCount += 1;
+          const mine = tippedUnits.get(gKey) ?? { eth: 0n, usdc: 0n };
+          if (row.tipToken === "ETH") {
+            mine.eth = addTipAmount(mine.eth, row.tipAmount);
+            communityEth = addTipAmount(communityEth, row.tipAmount);
+          } else if (row.tipToken === "USDC") {
+            mine.usdc = addTipAmount(mine.usdc, row.tipAmount);
+            communityUsdc = addTipAmount(communityUsdc, row.tipAmount);
+          }
+          tippedUnits.set(gKey, mine);
+        }
+        const rKey = `fid:${row.recipientFid}`;
+        const recipient = personFrom(people, rKey, {
+          key: rKey,
+          fid: row.recipientFid,
+          username: row.recipientUsername,
+          displayName: row.recipientDisplayName,
+          pfpUrl: row.recipientPfpUrl,
+          verified: true,
+        });
+        recipient.received += 1;
+        if (thisWeek) {
+          recipient.receivedThisWeek += 1;
+        }
+        if (potHasStarted && ts >= potEffectiveStartMs && ts <= potWeek.endMs) {
+          potReceivedCount.set(rKey, (potReceivedCount.get(rKey) ?? 0) + 1);
+          const prevEarliest = potEarliestReceived.get(rKey);
+          if (prevEarliest === undefined || ts < prevEarliest) {
+            potEarliestReceived.set(rKey, ts);
+          }
+        }
+        if (potHasStarted && ts >= prevPotEffectiveStartMs && ts <= prevPotWeek.endMs) {
+          prevPotReceivedCount.set(rKey, (prevPotReceivedCount.get(rKey) ?? 0) + 1);
+          const prevEarliest = prevPotEarliestReceived.get(rKey);
+          if (prevEarliest === undefined || ts < prevEarliest) {
+            prevPotEarliestReceived.set(rKey, ts);
+          }
+        }
+      }
+      for (const person of people.values()) {
+        person.score = 1000 + person.received * 50 + person.given * 20;
+        const tipped = tippedUnits.get(person.key);
+        if (tipped) {
+          person.tippedEth = formatTipUnits(tipped.eth);
+          person.tippedUsdc = formatTipUnits(tipped.usdc);
+        }
+      }
+      const standings = [...people.values()].sort(
+        (a, b) => b.score - a.score || b.received - a.received || b.given - a.given,
+      );
+      const mostThankedThisWeek = standings
+        .filter((p) => p.receivedThisWeek > 0)
+        .sort((a, b) => b.receivedThisWeek - a.receivedThisWeek)
+        .slice(0, 3)
+        .map((p) => ({
+          key: p.key,
+          fid: p.fid,
+          username: p.username,
+          displayName: p.displayName,
+          pfpUrl: p.pfpUrl,
+          count: p.receivedThisWeek,
+        }));
+      // Weekly Kindness Pot leaders: top 3 by credits received in a
+      // calendar week (Mon 00:00 – Sun 23:59, Asia/Almaty), ties
+      // broken by earliest received in that week. Prizes are the
+      // 50/30/20 split of WEEKLY_KINDNESS_POT_USDC. The same builder
+      // serves the current week and the previous (finalize) week.
+      const potPrizesUsdc = WEEKLY_KINDNESS_POT_SPLIT.map(
+        (share) => Math.round(WEEKLY_KINDNESS_POT_USDC * share * 100) / 100,
+      );
+      const buildPotLeaders = (
+        countMap: Map<string, number>,
+        earliestMap: Map<string, number>,
+        weekStartMs: number,
+      ): z.infer<typeof potLeaderShape>[] =>
+        [...people.values()]
+          .filter((p) => (countMap.get(p.key) ?? 0) > 0)
+          .sort((a, b) => {
+            const ca = countMap.get(a.key) ?? 0;
+            const cb = countMap.get(b.key) ?? 0;
+            if (cb !== ca) return cb - ca;
+            const ea = earliestMap.get(a.key) ?? Number.MAX_SAFE_INTEGER;
+            const eb = earliestMap.get(b.key) ?? Number.MAX_SAFE_INTEGER;
+            return ea - eb;
+          })
+          .slice(0, 3)
+          .map((p, idx) => ({
+            key: p.key,
+            fid: p.fid,
+            username: p.username,
+            displayName: p.displayName,
+            pfpUrl: p.pfpUrl,
+            receivedCount: countMap.get(p.key) ?? 0,
+            prizeUsdc: potPrizesUsdc[idx] ?? 0,
+            earliestReceivedAt: new Date(
+              earliestMap.get(p.key) ?? weekStartMs,
+            ).toISOString(),
+          }));
+      const potLeaders = buildPotLeaders(potReceivedCount, potEarliestReceived, potWeek.startMs);
+
+      // This week's recorded escrow contributions (newest first —
+      // rows arrive newest-first from the query above). Matched by
+      // the contract weekId stored on each pot row.
+      const potWeekIdSec = Math.floor(potWeek.startMs / 1000);
+      const potContributions = potContributionRows
+        .filter((row) => row.potWeekId === potWeekIdSec)
+        .map((row) => ({
+          id: row.id,
+          fid: row.giverFid ?? 0,
+          username: row.giverUsername,
+          displayName: row.giverDisplayName,
+          pfpUrl: row.giverPfpUrl,
+          amountUsdc: row.tipAmount ?? "0",
+          txHash: row.txHash,
+          createdAt: row.createdAt.toISOString(),
+        }));
+
+      // The previous week, once it was an escrow week: its leaders
+      // (for the owner's finalize panel) and its finalization record
+      // when one exists (for the "Paid out on-chain" display).
+      let lastWeek: z.infer<typeof boardResponse>["kindnessPot"]["lastWeek"] = null;
+      if (prevWeekIsEscrowWeek) {
+        const prevWeekIdSec = Math.floor(prevPotWeek.startMs / 1000);
+        const [fin] = await db
+          .select()
+          .from(schema.potFinalizations)
+          .where(eq(schema.potFinalizations.weekId, prevWeekIdSec));
+        let finalized: { txHash: string; finalizedAt: string; winners: { fid: number; username: string | null; address: string; amountUsdc: string }[] } | null =
+          null;
+        if (fin) {
+          let winners: { fid: number; username: string | null; address: string; amountUsdc: string }[] =
+            [];
+          try {
+            const parsed: unknown = JSON.parse(fin.winnersJson);
+            if (Array.isArray(parsed)) {
+              winners = parsed
+                .filter(
+                  (w): w is { fid: number; username: string | null; address: string; amountUsdc: string } =>
+                    typeof w === "object" &&
+                    w !== null &&
+                    typeof (w as { fid?: unknown }).fid === "number" &&
+                    typeof (w as { address?: unknown }).address === "string" &&
+                    typeof (w as { amountUsdc?: unknown }).amountUsdc === "string",
+                )
+                .map((w) => ({
+                  fid: w.fid,
+                  username: typeof w.username === "string" ? w.username : null,
+                  address: w.address,
+                  amountUsdc: w.amountUsdc,
+                }));
+            }
+          } catch {
+            winners = [];
+          }
+          finalized = {
+            txHash: fin.txHash,
+            finalizedAt: fin.createdAt.toISOString(),
+            winners,
+          };
+        }
+        lastWeek = {
+          weekStart: new Date(prevPotWeek.startMs).toISOString(),
+          weekEnd: new Date(prevPotWeek.endMs).toISOString(),
+          weekLabel: prevPotWeek.label,
+          weekId: prevWeekIdSec,
+          leaders: buildPotLeaders(
+            prevPotReceivedCount,
+            prevPotEarliestReceived,
+            prevPotWeek.startMs,
+          ),
+          finalized,
+        };
+      }
+
+      // The public feed and the credit total never include pot
+      // contribution rows — a contribution is not a credit.
+      const feedRows = rows.filter((row) => row.kind !== "pot");
+      return {
+        credits: feedRows.slice(0, 60).map((row) => ({
+          id: row.id,
+          kind: row.kind,
+          giverFid: row.giverFid,
+          giverUsername: row.giverUsername,
+          giverDisplayName: row.giverDisplayName,
+          giverPfpUrl: row.giverPfpUrl,
+          giverVerified: row.giverVerified,
+          recipientFid: row.recipientFid,
+          recipientUsername: row.recipientUsername,
+          recipientDisplayName: row.recipientDisplayName,
+          recipientPfpUrl: row.recipientPfpUrl,
+          category: row.category,
+          note: row.note,
+          txHash: row.txHash,
+          tipToken: row.tipToken,
+          tipAmount: row.tipAmount,
+          tipAddress: row.tipAddress,
+          createdAt: row.createdAt.toISOString(),
+        })),
+        standings: standings.slice(0, 25),
+        mostThankedThisWeek,
+        totalCredits: feedRows.length,
+        kindnessPaid: {
+          tipCount,
+          ethTotal: formatTipUnits(communityEth),
+          usdcTotal: formatTipUnits(communityUsdc),
+        },
+        kindnessPot: {
+          totalUsdc: WEEKLY_KINDNESS_POT_USDC,
+          prizesUsdc: potPrizesUsdc,
+          weekStart: new Date(potWeek.startMs).toISOString(),
+          weekEnd: new Date(potWeek.endMs).toISOString(),
+          weekLabel: potWeek.label,
+          weekId: potWeekIdSec,
+          hasStarted: potHasStarted,
+          startsAt: new Date(WEEKLY_KINDNESS_POT_START_MS).toISOString(),
+          startLabel: WEEKLY_KINDNESS_POT_START_LABEL,
+          escrowStartsAt: new Date(WEEKLY_KINDNESS_POT_ESCROW_START_MS).toISOString(),
+          leaders: potHasStarted ? potLeaders : [],
+          contributions: potContributions,
+          lastWeek,
+        },
+      };
+    },
+  }),
+
+  searchUsers: defineAction({
+    description:
+      "Searches real Farcaster accounts by name or username for the recipient picker. Returns up to 8 accounts with fid, username, display name, and profile picture; recipients can only be picked from these results.",
+    request: z.object({ query: z.string().trim().min(2).max(40) }),
+    response: z.object({
+      users: z.array(
+        z.object({
+          fid: z.number(),
+          username: z.string().nullable(),
+          displayName: z.string().nullable(),
+          pfpUrl: z.string().nullable(),
+        }),
+      ),
+    }),
+    async handler(_ctx, args) {
+      const users = await searchFarcasterUsers(args.query);
+      return { users };
+    },
+  }),
+
+  getRecipientWallets: defineAction({
+    description:
+      "Returns the Ethereum addresses a Farcaster account has verified on Farcaster (from the same Warpcast user-by-fid lookup used for profiles), so the tip form can pre-fill the recipient's wallet. Returns an empty list when the account has no verified Ethereum wallet; addresses are only ever the ones reported for that fid, never invented.",
+    request: z.object({ fid: z.number().int().positive() }),
+    response: z.object({
+      fid: z.number(),
+      username: z.string().nullable(),
+      addresses: z.array(z.string()),
+    }),
+    async handler(_ctx, args) {
+      const profile = await resolveProfile(args.fid);
+      if (!profile) {
+        throw new Error(
+          "That Farcaster account couldn't be found — pick someone from the search results.",
+        );
+      }
+      return {
+        fid: profile.fid,
+        username: profile.username,
+        addresses: profile.verifiedEthAddresses,
+      };
+    },
+  }),
+
+  giveCredit: defineAction({
+    description:
+      "Gives one kindness credit to a Farcaster member picked from user search. The giver's identity comes only from their server-verified Quick Auth token (audience pinned to ns-kindness-credits.vercel.app) — there is no other way to write; self-thanks, exact duplicates within 15 minutes, and rate-limit excesses are rejected server-side, a giver may thank the same recipient at most once per Asia/Almaty calendar day (a second same-day thank-you to that person is rejected with a plain message; tips are exempt from this per-pair daily limit), and a retried submission with the same idempotency key returns the original credit instead of duplicating it.",
+    request: z.object({
+      auth: authShape,
+      recipientFid: z.number().int().positive(),
+      category: z.enum(CATEGORIES),
+      note: z.string().trim().max(120).default(""),
+      idempotencyKey: z.string().trim().min(8).max(64),
+    }),
+    response: writeResponse,
+    async handler(ctx, args): Promise<z.infer<typeof writeResponse>> {
+      const caller = await resolveCaller(args.auth);
+      const db = ctx.db<typeof schema>();
+
+      const existing = await db.select().from(schema.credits);
+      const byKey = existing.find((row) => row.idempotencyKey === args.idempotencyKey);
+      if (byKey) return { creditId: byKey.id, duplicate: true };
+
+      const recipient = await resolveProfile(args.recipientFid);
+      if (!recipient) {
+        throw new Error(
+          "That Farcaster account couldn't be found — pick someone from the search results.",
+        );
+      }
+      assertNotSelf(caller, recipient);
+
+      const now = Date.now();
+      const mine = existing.filter((row) => isSameGiver(row, caller) && row.kind === "credit");
+      const lastHour = mine.filter((row) => now - row.createdAt.getTime() < 3600 * 1000);
+      if (lastHour.length >= RATE_LIMIT_PER_HOUR) {
+        throw new Error("That's a lot of kindness in one hour — take a breather and try again later.");
+      }
+      // Per-pair daily limit: one regular credit per giver → recipient
+      // per Asia/Almaty calendar day. `mine` holds only kind "credit"
+      // rows, so tips never count toward it — and recordTip carries
+      // no such check at all, so a tip to someone already thanked
+      // today still records.
+      const dayStartMs = calendarDayStartMs(now);
+      const thankedToday = mine.some(
+        (row) =>
+          row.recipientFid === args.recipientFid && row.createdAt.getTime() >= dayStartMs,
+      );
+      if (thankedToday) {
+        const who = recipient.username
+          ? `@${recipient.username}`
+          : (recipient.displayName ?? "them");
+        throw new Error(
+          `You've already thanked ${who} today — you can thank them again tomorrow.`,
+        );
+      }
+      const pairToday = mine.filter(
+        (row) =>
+          row.recipientFid === args.recipientFid && now - row.createdAt.getTime() < 24 * 3600 * 1000,
+      );
+      if (pairToday.length >= PAIR_LIMIT_PER_DAY) {
+        throw new Error(
+          "You've thanked them plenty today — spread the kindness around and try them again tomorrow.",
+        );
+      }
+      const duplicate = mine.find(
+        (row) =>
+          row.recipientFid === args.recipientFid &&
+          row.category === args.category &&
+          now - row.createdAt.getTime() < DUPLICATE_WINDOW_MS,
+      );
+      if (duplicate) {
+        throw new Error(
+          "You just thanked them for that — give it a little while before thanking them for the same thing again.",
+        );
+      }
+
+      const [row] = await db
+        .insert(schema.credits)
+        .values({
+          kind: "credit",
+          giverFid: caller.fid,
+          giverUsername: caller.username,
+          giverDisplayName: caller.displayName,
+          giverPfpUrl: caller.pfpUrl,
+          giverVerified: true,
+          recipientFid: recipient.fid,
+          recipientUsername: recipient.username,
+          recipientDisplayName: recipient.displayName,
+          recipientPfpUrl: recipient.pfpUrl,
+          category: args.category,
+          note: args.note,
+          idempotencyKey: args.idempotencyKey,
+        })
+        .returning();
+      if (!row) throw new Error("Could not save that credit.");
+      ctx.invalidateQueries();
+      // Notify the recipient if they've added the app and enabled
+      // notifications. This runs strictly after the write and swallows
+      // every error — a failed notification never fails the credit.
+      await sendCreditNotification(ctx, {
+        creditId: row.id,
+        recipientFid: recipient.fid,
+        giver: { username: caller.username, displayName: caller.displayName },
+        category: args.category,
+        note: args.note,
+      });
+      return { creditId: row.id, duplicate: false };
+    },
+  }),
+
+  handleWebhook: defineAction({
+    description:
+      "Receives Farcaster mini app webhook events (the production endpoint is https://ns-kindness-credits.vercel.app/api/webhook, wired to this same logic): miniapp_added / frame_added and notifications_enabled store the fid's notification token + URL, notifications_disabled and miniapp_removed / frame_removed delete it. Only the signed JSON Farcaster Signature envelope ({ header, payload, signature }) is accepted — the plain decoded shape is not — and a notification URL is stored only when it is an https URL on Farcaster's own notification endpoint host (api.farcaster.xyz), so a forged event cannot redirect a member's notifications or token to an attacker host. Always succeeds for a well-formed event so the client stops retrying.",
+    request: webhookEventShape,
+    response: webhookResponse,
+    async handler(ctx, args): Promise<z.infer<typeof webhookResponse>> {
+      let fid: number | undefined;
+      let event: string | undefined;
+      let details: { token: string; url: string } | undefined;
+      if (args.header && args.payload) {
+        const header = b64urlJson(args.header);
+        const payload = b64urlJson(args.payload);
+        const headerFid = Number(header?.fid);
+        if (Number.isInteger(headerFid) && headerFid > 0) fid = headerFid;
+        if (typeof payload?.event === "string") event = payload.event;
+        const rawDetails = payload?.notificationDetails as
+          | { token?: unknown; url?: unknown }
+          | undefined;
+        if (
+          rawDetails &&
+          typeof rawDetails.token === "string" &&
+          rawDetails.token.length > 0 &&
+          rawDetails.token.length <= 4096 &&
+          typeof rawDetails.url === "string" &&
+          rawDetails.url.length <= 1024 &&
+          isNotificationUrl(rawDetails.url)
+        ) {
+          details = { token: rawDetails.token, url: rawDetails.url };
+        }
+      }
+      if (fid !== undefined && event) {
+        await applyWebhookEvent(ctx, fid, event, details);
+      }
+      return { ok: true as const };
+    },
+  }),
+
+  recordTip: defineAction({
+    description:
+      "Records an on-chain Base tip as a kindness credit after the sender's wallet has confirmed a successful transaction receipt. The tx hash is unique — the same transaction can never be recorded twice — and the tip's recipient is a Farcaster member picked from user search, never the giver themselves; a tip whose destination is one of the giver's own verified Farcaster wallet addresses is also rejected as a self-tip.",
+    request: z.object({
+      auth: authShape,
+      recipientFid: z.number().int().positive(),
+      txHash: z.string().regex(/^0x[0-9a-fA-F]{64}$/, "That transaction hash doesn't look right."),
+      token: z.enum(["ETH", "USDC"]),
+      amount: z
+        .string()
+        .trim()
+        .regex(/^\d+(\.\d+)?$/, "That tip amount doesn't look right.")
+        .max(16),
+      toAddress: z.string().regex(/^0x[0-9a-fA-F]{40}$/, "That wallet address doesn't look right."),
+    }),
+    response: writeResponse,
+    async handler(ctx, args): Promise<z.infer<typeof writeResponse>> {
+      const caller = await resolveCaller(args.auth);
+      const db = ctx.db<typeof schema>();
+
+      const existing = await db.select().from(schema.credits);
+      const byHash = existing.find(
+        (row) => row.txHash !== null && row.txHash.toLowerCase() === args.txHash.toLowerCase(),
+      );
+      if (byHash) return { creditId: byHash.id, duplicate: true };
+
+      const recipient = await resolveProfile(args.recipientFid);
+      if (!recipient) {
+        throw new Error(
+          "That Farcaster account couldn't be found — pick someone from the search results.",
+        );
+      }
+      assertNotSelf(caller, recipient);
+      // Self-tip by wallet: the destination being one of the giver's
+      // own verified Farcaster addresses is a self-tip too, whether
+      // the address was auto-filled from a profile or pasted by hand.
+      const destLower = args.toAddress.toLowerCase();
+      if (caller.verifiedEthAddresses.some((a) => a.toLowerCase() === destLower)) {
+        throw new Error("That's your own wallet address — tipping yourself doesn't count.");
+      }
+
+      const [row] = await db
+        .insert(schema.credits)
+        .values({
+          kind: "tip",
+          giverFid: caller.fid,
+          giverUsername: caller.username,
+          giverDisplayName: caller.displayName,
+          giverPfpUrl: caller.pfpUrl,
+          giverVerified: true,
+          recipientFid: recipient.fid,
+          recipientUsername: recipient.username,
+          recipientDisplayName: recipient.displayName,
+          recipientPfpUrl: recipient.pfpUrl,
+          category: "tip",
+          note: "",
+          txHash: args.txHash.toLowerCase(),
+          tipToken: args.token,
+          tipAmount: args.amount,
+          tipAddress: args.toAddress,
+        })
+        .returning();
+      if (!row) throw new Error("Could not record that tip.");
+      ctx.invalidateQueries();
+      return { creditId: row.id, duplicate: false };
+    },
+  }),
+
+  backfillVerifiedTips: defineAction({
+    description:
+      "Backfills two owner-verified on-chain tips from Dec 14, 2026 (1 USDC each from @bhammond to @warfield and @itsfranco on Base) whose recordTip step never landed after the wallets confirmed. The tip data is fixed in code — nothing caller-supplied is inserted — profiles are resolved server-side from the fids exactly like recordTip, and each insert is keyed by its transaction hash under the same one-tip-per-hash guard, so re-running returns alreadyPresent for both and inserts nothing.",
+    request: z.object({}),
+    response: backfillResponse,
+    async handler(ctx): Promise<z.infer<typeof backfillResponse>> {
+      return runVerifiedTipBackfill(ctx);
+    },
+  }),
+
+  recordPotContribution: defineAction({
+    description:
+      "Records one confirmed on-chain contribution to the Weekly Kindness Pot escrow (KindnessPot contract on Base) as a kind 'pot' row, after the contributor's wallet has seen a successful transaction receipt. The contributor's identity comes only from their server-verified Quick Auth token. The weekId must be the current calendar week's Monday 00:00 Asia/Almaty in unix seconds and the escrow must have started (Monday, Dec 28, 2026); a contribution to an already-finalized week is rejected. The tx hash is unique — one row per transaction, so a retry returns the existing row instead of double-counting. Pot rows never count as kindness credits and never affect scores, standings, or Kindness paid.",
+    request: z.object({
+      auth: authShape,
+      txHash: z.string().regex(/^0x[0-9a-fA-F]{64}$/, "That transaction hash doesn't look right."),
+      amount: z
+        .string()
+        .trim()
+        .regex(/^\d+(\.\d+)?$/, "That contribution amount doesn't look right.")
+        .max(16),
+      weekId: z.number().int().positive(),
+    }),
+    response: writeResponse,
+    async handler(ctx, args): Promise<z.infer<typeof writeResponse>> {
+      const caller = await resolveCaller(args.auth);
+      const db = ctx.db<typeof schema>();
+
+      const existing = await db.select().from(schema.credits);
+      const byHash = existing.find(
+        (row) => row.txHash !== null && row.txHash.toLowerCase() === args.txHash.toLowerCase(),
+      );
+      if (byHash) return { creditId: byHash.id, duplicate: true };
+
+      const now = Date.now();
+      if (now < WEEKLY_KINDNESS_POT_ESCROW_START_MS) {
+        throw new Error(
+          "The on-chain pot opens Monday, Dec 28 — contributions aren't being recorded yet.",
+        );
+      }
+      // Contributions land in the CURRENT week's bucket only: the
+      // weekId the client passes must be this week's Monday, derived
+      // here with the same calendar-week helper the pot ranking
+      // uses, so a stale or hand-made weekId can't file a
+      // contribution into the wrong week.
+      const currentWeekId = Math.floor(calendarWeekRange(now).startMs / 1000);
+      if (args.weekId !== currentWeekId) {
+        throw new Error(
+          "That contribution is for a different week — reopen the app so it records against the current week's pot.",
+        );
+      }
+      const [fin] = await db
+        .select()
+        .from(schema.potFinalizations)
+        .where(eq(schema.potFinalizations.weekId, args.weekId));
+      if (fin) {
+        throw new Error("This week's pot has already been finalized — contributions are closed.");
+      }
+
+      const [row] = await db
+        .insert(schema.credits)
+        .values({
+          kind: "pot",
+          giverFid: caller.fid,
+          giverUsername: caller.username,
+          giverDisplayName: caller.displayName,
+          giverPfpUrl: caller.pfpUrl,
+          giverVerified: true,
+          // A contribution is to the pot, not to a person: the
+          // contributor fills the recipient snapshot too. getBoard
+          // excludes kind "pot" rows from every person aggregate,
+          // so this self-snapshot never scores.
+          recipientFid: caller.fid,
+          recipientUsername: caller.username,
+          recipientDisplayName: caller.displayName,
+          recipientPfpUrl: caller.pfpUrl,
+          category: "pot",
+          note: "",
+          txHash: args.txHash.toLowerCase(),
+          tipToken: "USDC",
+          tipAmount: args.amount,
+          potWeekId: args.weekId,
+        })
+        .returning();
+      if (!row) throw new Error("Could not record that contribution.");
+      ctx.invalidateQueries();
+      return { creditId: row.id, duplicate: false };
+    },
+  }),
+
+  markPotFinalized: defineAction({
+    description:
+      "Marks one Weekly Kindness Pot week as finalized on-chain, after the owner's KindnessPot finalize transaction has confirmed on Base. Only the pot owner (fid 3354673, @bhammond — verified from the Quick Auth token, never from a client-supplied fid) can call it. The week must be an escrow week (its Monday on/after Dec 28, 2026, 00:00 Asia/Almaty) that has fully ended and has not already been finalized; the winners and the exact USDC amount each received are stored verbatim so the pot card can show 'Paid out on-chain' with the transaction. A retry with the same week and transaction hash returns the existing record.",
+    request: z.object({
+      auth: authShape,
+      weekId: z.number().int().positive(),
+      txHash: z.string().regex(/^0x[0-9a-fA-F]{64}$/, "That transaction hash doesn't look right."),
+      winners: z
+        .array(
+          z.object({
+            fid: z.number().int().positive(),
+            address: z
+              .string()
+              .regex(/^0x[0-9a-fA-F]{40}$/, "That wallet address doesn't look right."),
+            amountUsdc: z
+              .string()
+              .trim()
+              .regex(/^\d+(\.\d+)?$/, "That payout amount doesn't look right.")
+              .max(16),
+          }),
+        )
+        .min(1)
+        .max(3),
+    }),
+    response: z.object({ ok: z.literal(true), duplicate: z.boolean() }),
+    async handler(
+      ctx,
+      args,
+    ): Promise<{ ok: true; duplicate: boolean }> {
+      const caller = await resolveCaller(args.auth);
+      if (caller.fid !== POT_OWNER_FID) {
+        throw new Error("Only the pot owner can finalize a week.");
+      }
+      const db = ctx.db<typeof schema>();
+
+      const weekStartMs = args.weekId * 1000;
+      if (weekStartMs < WEEKLY_KINDNESS_POT_ESCROW_START_MS) {
+        throw new Error("That week predates the on-chain pot — it was paid manually.");
+      }
+      // The weekId must be a real pot-week Monday (the same calendar
+      // math as the ranking) and the week must have fully ended.
+      if (calendarWeekRange(weekStartMs + 1).startMs !== weekStartMs) {
+        throw new Error("That week doesn't line up with a pot week.");
+      }
+      if (Date.now() < weekStartMs + WEEK_MS) {
+        throw new Error("That week hasn't ended yet — finalize it after Sunday night.");
+      }
+
+      const [existingFin] = await db
+        .select()
+        .from(schema.potFinalizations)
+        .where(eq(schema.potFinalizations.weekId, args.weekId));
+      if (existingFin) {
+        if (existingFin.txHash.toLowerCase() === args.txHash.toLowerCase()) {
+          return { ok: true as const, duplicate: true };
+        }
+        throw new Error("That week has already been finalized on-chain.");
+      }
+
+      // Winners' usernames are resolved server-side from their fids
+      // for display — the client supplies only fid + address +
+      // amount, and a name it made up is never stored.
+      const winners: { fid: number; username: string | null; address: string; amountUsdc: string }[] =
+        [];
+      for (const winner of args.winners) {
+        const profile = await resolveProfile(winner.fid);
+        winners.push({
+          fid: winner.fid,
+          username: profile?.username ?? null,
+          address: winner.address,
+          amountUsdc: winner.amountUsdc,
+        });
+      }
+
+      await db.insert(schema.potFinalizations).values({
+        weekId: args.weekId,
+        txHash: args.txHash.toLowerCase(),
+        winnersJson: JSON.stringify(winners),
+      });
+      ctx.invalidateQueries();
+      return { ok: true as const, duplicate: false };
+    },
+  }),
+} satisfies ActionsModule;
