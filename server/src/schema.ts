@@ -33,13 +33,16 @@
 // only after the owner's finalize transaction confirmed on Base.
 //
 // A fourth table, `pot_settings`, is a tiny key/value store for the
-// pot's one-time setup facts. Its first (and so far only) entries are
-// the KindnessPot escrow contract's address and deployment
-// transaction hash, written once by setPotContractAddress after Ben
-// deploys the contract from inside the app and the server verifies
-// the deployment receipt on Base. getBoard reads the address back
-// out and returns it as kindnessPot.contractAddress, so the client
-// learns where the pot contract lives without a rebuild.
+// pot's one-time setup facts. Its first entries are the KindnessPot
+// escrow contract's address and deployment transaction hash, written
+// once by setPotContractAddress after Ben deploys the contract from
+// inside the app and the server verifies the deployment receipt on
+// Base. getBoard reads the address back out and returns it as
+// kindnessPot.contractAddress, so the client learns where the pot
+// contract lives without a rebuild. A third entry is the pot chain
+// sync's block watermark (pot_chain_sync_last_block): the last Base
+// block getBoard has fully scanned for the contract's Contributed
+// events while reconciling the contributor list from the chain.
 //
 // A second table, `notification_tokens`, holds one Farcaster mini app
 // notification token per fid — the token + notification URL a Farcaster
