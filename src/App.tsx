@@ -69,6 +69,22 @@ type FarcasterUser,
 
 type Credit = Board["credits"][number];
 type Person = Board["standings"][number];
+// One row of the Standings tab's weekly view: the Social Credit
+// formula applied to the current calendar week only (see
+// weeklyStandings in the component). allTimeScore and earliestMs
+// are ranking tie-breakers, not displayed.
+type WeeklyStanding = {
+  key: string;
+  fid: number | null;
+  username: string | null;
+  displayName: string | null;
+  pfpUrl: string | null;
+  received: number;
+  given: number;
+  gained: number;
+  allTimeScore: number;
+  earliestMs: number;
+};
 type SearchUser = Awaited<ReturnType<typeof api.searchUsers>>["users"][number];
 type CategoryId = "helped" | "intro" | "generous" | "fixed" | "gear" | "knowledge" | "fed" | "day";
 type AuthPayload = { token: string };
@@ -675,12 +691,12 @@ export function App() {
   }
 
   // ----- bottom tabs -----
-  // Three tabs over one mounted page: inactive panels are hidden with
+  // Four tabs over one mounted page: inactive panels are hidden with
   // display:none, never unmounted, so switching tabs never reloads the
   // board and never loses give-form state (recipient, category, note,
   // wallet connection, pending-tip recovery).
-  const [activeTab, setActiveTab] = useState<"give" | "feed" | "standings">("give");
-  function switchTab(tab: "give" | "feed" | "standings") {
+  const [activeTab, setActiveTab] = useState<"give" | "feed" | "pot" | "standings">("give");
+  function switchTab(tab: "give" | "feed" | "pot" | "standings") {
     setActiveTab(tab);
     window.scrollTo({ top: 0 });
   }
@@ -1165,14 +1181,26 @@ export function App() {
   // as a no-"to" transaction from the connected wallet, waits for
   // the receipt's contractAddress, and records it through
   // setPotContractAddress (the server re-verifies the receipt on
-  // Base before storing). The panel is NOT gated on the Dec 28
-  // escrow start — the contract has to exist before contributions
-  // can open — but deploying changes nothing else: contribute and
-  // finalize still wait for an address AND the gate.
+  // Base before storing). The receipt watch asks BOTH the wallet
+  // provider and the public Base RPC: the Farcaster wallet's
+  // provider has handed back success receipts with no
+  // contractAddress, which must never read as a failed deployment
+  // (three good deployments went unrecorded that way). The panel
+  // also carries a recovery field — paste an existing deployment's
+  // transaction hash and the app records that deployment from its
+  // public-RPC receipt instead. The panel is NOT gated on the
+  // Dec 28 escrow start — the contract has to exist before
+  // contributions can open — but deploying changes nothing else:
+  // contribute and finalize still wait for an address AND the gate.
   const [deployStatus, setDeployStatus] = useState<{ msg: ReactNode; isErr: boolean } | null>(null);
   const [deployBusy, setDeployBusy] = useState(false);
   const [deploySlow, setDeploySlow] = useState(false);
   const [deployedPotAddress, setDeployedPotAddress] = useState<string | null>(null);
+  // Recovery path: the hash of a deployment that already happened
+  // (e.g. one whose receipt the wallet provider never completed),
+  // recorded from its public-RPC receipt instead of a fresh deploy.
+  const [deployHashInput, setDeployHashInput] = useState("");
+  const [recordBusy, setRecordBusy] = useState(false);
 
   function sayDeploy(msg: ReactNode, isErr = false) {
     setDeployStatus({ msg, isErr });
@@ -1254,31 +1282,54 @@ export function App() {
           </a>
         </>,
       );
-      // Poll the wallet provider for the receipt until it names the
-      // deployed contract (the watchReceipt pattern, extended to
-      // return the address instead of just the outcome).
+      // Poll for the receipt until it names the deployed contract.
+      // Every try asks BOTH the wallet provider and the public Base
+      // RPC (baseRpcCall): the Farcaster wallet's provider has
+      // returned receipts with a success status but no
+      // contractAddress, so a receipt settles the outcome only when
+      // it carries the address (a win) or a 0x0 status from either
+      // source (a real failure). A 0x1 receipt WITHOUT the address
+      // is not a failure and never ends the watch — polling
+      // continues and the other source's copy gets its chance.
       let contractAddress: string | null = null;
       let deployFailed = false;
       for (let tries = 0; tries < 40; tries++) {
+        type DeployReceipt = {
+          status?: string;
+          contractAddress?: string | null;
+        } | null;
+        const receipts: DeployReceipt[] = [];
         try {
-          const receipt = (await provider.request({
-            method: "eth_getTransactionReceipt",
-            params: [hash],
-          })) as { status?: string; contractAddress?: string | null } | null;
-          if (receipt) {
-            if (
-              receipt.status === "0x1" &&
-              typeof receipt.contractAddress === "string" &&
-              receipt.contractAddress
-            ) {
-              contractAddress = receipt.contractAddress;
-            } else {
-              deployFailed = true;
-            }
-            break;
-          }
+          receipts.push(
+            (await provider.request({
+              method: "eth_getTransactionReceipt",
+              params: [hash],
+            })) as DeployReceipt,
+          );
         } catch {
-          // keep polling
+          // this source didn't answer — the other may
+        }
+        try {
+          receipts.push(
+            (await baseRpcCall("eth_getTransactionReceipt", [hash])) as DeployReceipt,
+          );
+        } catch {
+          // this source didn't answer — the other may
+        }
+        const won = receipts.find(
+          (r) =>
+            r !== null &&
+            r.status === "0x1" &&
+            typeof r.contractAddress === "string" &&
+            r.contractAddress,
+        );
+        if (won) {
+          contractAddress = won.contractAddress as string;
+          break;
+        }
+        if (receipts.some((r) => r !== null && r.status === "0x0")) {
+          deployFailed = true;
+          break;
         }
         await new Promise((resolve) => setTimeout(resolve, 2500));
       }
@@ -1356,6 +1407,85 @@ export function App() {
     } finally {
       setDeployBusy(false);
       setDeploySlow(false);
+    }
+  }
+
+  // Recovery: record a deployment that already happened on Base
+  // but was never recorded in the app (the panel kept showing the
+  // setup step, inviting a pointless second deployment). The
+  // receipt is read from the public Base RPC — deliberately NOT
+  // the wallet provider, whose receipt handling is what failed —
+  // and the address it names goes through the exact same
+  // setPotContractAddress call the deploy flow makes; the server
+  // re-verifies the receipt before storing anything.
+  async function recordExistingDeployment() {
+    const txHash = deployHashInput.trim();
+    if (!/^0x[0-9a-fA-F]{64}$/.test(txHash)) {
+      sayDeploy(
+        "That doesn't look like a transaction hash — paste the full 0x… hash of the deployment transaction.",
+        true,
+      );
+      return;
+    }
+    setRecordBusy(true);
+    try {
+      const receipt = (await baseRpcCall("eth_getTransactionReceipt", [txHash])) as {
+        status?: string;
+        contractAddress?: string | null;
+      } | null;
+      if (!receipt) {
+        sayDeploy(
+          "Base doesn't have a receipt for that transaction yet — it may still be confirming. Give it a moment and try again.",
+          true,
+        );
+        return;
+      }
+      if (receipt.status === "0x0") {
+        sayDeploy(
+          "That transaction failed on Base, so it created no contract — nothing was recorded.",
+          true,
+        );
+        return;
+      }
+      const contractAddress =
+        typeof receipt.contractAddress === "string" && receipt.contractAddress
+          ? receipt.contractAddress
+          : null;
+      if (!contractAddress) {
+        sayDeploy(
+          "That transaction's receipt names no contract — it doesn't look like a contract deployment, so nothing was recorded.",
+          true,
+        );
+        return;
+      }
+      setDeployedPotAddress(contractAddress);
+      const auth = await buildAuth();
+      if (!auth) throw new Error("no verified Farcaster sign-in in this view");
+      await api.setPotContractAddress({ auth, address: contractAddress, txHash });
+      sayDeploy(
+        <>
+          Pot contract live: {contractAddress}. Contributions open Monday, Dec 28 — the
+          pot card switches to the on-chain pot then.{" "}
+          <a
+            href={`https://basescan.org/address/${contractAddress}`}
+            target="_blank"
+            rel="noopener noreferrer"
+            className="underline font-bold"
+          >
+            View on Basescan
+          </a>
+        </>,
+      );
+      invalidate();
+    } catch (error) {
+      sayDeploy(
+        `Recording that deployment didn't go through: ${
+          error instanceof Error ? error.message : "unknown error"
+        }`,
+        true,
+      );
+    } finally {
+      setRecordBusy(false);
     }
   }
 
@@ -2151,6 +2281,113 @@ export function App() {
     : "";
   const kindnessPot = board.data?.kindnessPot ?? null;
   const potLeaders = kindnessPot?.leaders ?? [];
+
+  // ----- Standings tab: weekly / all-time toggle -----
+  // Local UI state only — switching never refetches the board and
+  // never touches the other tabs' state.
+  const [standingsMode, setStandingsMode] = useState<"weekly" | "alltime">("alltime");
+
+  // Weekly standings: the Social Credit formula applied to the
+  // current calendar week only — the same Monday 00:00 Asia/Almaty
+  // week the pot uses: the window opens at kindnessPot.weekStart,
+  // the exact instant the server computes its pot leaders from,
+  // and runs to now. +50 per credit received, +20 per credit
+  // given; tip credits count the same as regular credits (the
+  // board's credit list never contains "pot" contribution rows).
+  // The 1,000 base is an all-time concept, so weekly rows show
+  // points gained with no base added. Ranking: gained desc, then
+  // all-time score desc, then earliest credit in the week.
+  // Display identity and the all-time score come from the
+  // standings when the person is on it, otherwise from the credit
+  // rows themselves.
+  const weeklyStandings: WeeklyStanding[] = useMemo(() => {
+    if (!board.data || !kindnessPot) return [];
+    const weekStartMs = Date.parse(kindnessPot.weekStart);
+    if (!Number.isFinite(weekStartMs)) return [];
+    const personByFid = new Map<number, Person>();
+    for (const p of standings) {
+      if (p.fid !== null) personByFid.set(p.fid, p);
+    }
+    const aggs = new Map<string, WeeklyStanding>();
+    const ensure = (
+      key: string,
+      fid: number | null,
+      username: string | null,
+      displayName: string | null,
+      pfpUrl: string | null,
+    ): WeeklyStanding => {
+      const existing = aggs.get(key);
+      if (existing) return existing;
+      const person = fid !== null ? personByFid.get(fid) : undefined;
+      const agg: WeeklyStanding = {
+        key,
+        fid: person?.fid ?? fid,
+        username: person?.username ?? username,
+        displayName: person?.displayName ?? displayName,
+        pfpUrl: person?.pfpUrl ?? pfpUrl,
+        received: 0,
+        given: 0,
+        gained: 0,
+        allTimeScore: person?.score ?? 1000,
+        earliestMs: Number.POSITIVE_INFINITY,
+      };
+      aggs.set(key, agg);
+      return agg;
+    };
+    for (const credit of board.data.credits) {
+      const ts = Date.parse(credit.createdAt);
+      if (!Number.isFinite(ts) || ts < weekStartMs) continue;
+      const recipient = ensure(
+        `fid:${credit.recipientFid}`,
+        credit.recipientFid,
+        credit.recipientUsername,
+        credit.recipientDisplayName,
+        credit.recipientPfpUrl,
+      );
+      recipient.received += 1;
+      recipient.gained += 50;
+      if (ts < recipient.earliestMs) recipient.earliestMs = ts;
+      const giverKey =
+        credit.giverFid !== null
+          ? `fid:${credit.giverFid}`
+          : `legacy:${(credit.giverUsername ?? "").toLowerCase()}`;
+      const giver = ensure(
+        giverKey,
+        credit.giverFid,
+        credit.giverUsername,
+        credit.giverDisplayName,
+        credit.giverPfpUrl,
+      );
+      giver.given += 1;
+      giver.gained += 20;
+      if (ts < giver.earliestMs) giver.earliestMs = ts;
+    }
+    return [...aggs.values()]
+      .filter((a) => a.gained > 0)
+      .sort(
+        (a, b) =>
+          b.gained - a.gained || b.allTimeScore - a.allTimeScore || a.earliestMs - b.earliestMs,
+      );
+  }, [board.data, kindnessPot, standings]);
+
+  // Given counts for the Most Thanked rows, over the same trailing
+  // 7 days the server uses for its receivedThisWeek counts (now
+  // minus 7 days). The payload's mostThanked entries carry only
+  // their received count, so given is tallied from the board's
+  // credits.
+  const mostThankedGiven = useMemo(() => {
+    const counts = new Map<number, number>();
+    if (!board.data) return counts;
+    const sinceMs = Date.now() - 7 * 24 * 3600 * 1000;
+    for (const credit of board.data.credits) {
+      if (credit.giverFid === null) continue;
+      const ts = Date.parse(credit.createdAt);
+      if (Number.isFinite(ts) && ts >= sinceMs) {
+        counts.set(credit.giverFid, (counts.get(credit.giverFid) ?? 0) + 1);
+      }
+    }
+    return counts;
+  }, [board.data]);
   // The effective pot contract address: the build-time constant
   // when it is set (an override), otherwise the address the server
   // stored after Ben's in-app deployment and reports on the board.
@@ -2920,9 +3157,9 @@ export function App() {
 
         </div>
 
-        {/* ===== Standings tab, part 1: Weekly Kindness Pot, then standings ===== */}
-        <div style={{ display: activeTab === "standings" ? undefined : "none" }}>
-        {/* Weekly Kindness Pot — first card on the Standings tab.
+        {/* ===== Pot tab, part 1: the Weekly Kindness Pot card ===== */}
+        <div style={{ display: activeTab === "pot" ? undefined : "none" }}>
+        {/* Weekly Kindness Pot — the Pot tab's card.
             Week 1 (Dec 21–27, 2026): display only — the app never
             custodies money; the owner pays winners manually with
             the tip feature. From week 2 (Dec 28, 2026) in escrow
@@ -3534,6 +3771,42 @@ export function App() {
                   Cancel waiting
                 </button>
               ) : null}
+              <div
+                className="mt-4"
+                style={{ borderTop: "1px solid var(--border)", paddingTop: 12 }}
+              >
+                <p className="m-0 text-sm font-bold">
+                  Already deployed it? Record an existing deployment
+                </p>
+                <p className="m-0 mt-0.5 text-sm leading-snug" style={{ color: "var(--dim)" }}>
+                  If a deployment already went through from your wallet but the app never
+                  recorded it, paste its transaction hash — the app reads the contract
+                  address from the receipt on Base and records it here, no second
+                  deployment needed.
+                </p>
+                <input
+                  type="text"
+                  aria-label="Deployment transaction hash"
+                  placeholder="0x… deployment transaction hash"
+                  value={deployHashInput}
+                  onChange={(e) => setDeployHashInput(e.target.value)}
+                  className="w-full rounded-xl px-3 py-2.5 text-[15px] mt-2 font-mono"
+                  style={{
+                    background: "var(--surface)",
+                    border: "1px solid var(--border)",
+                    color: "var(--text)",
+                  }}
+                />
+                <button
+                  type="button"
+                  onClick={() => void recordExistingDeployment()}
+                  disabled={recordBusy || deployBusy || deployHashInput.trim() === ""}
+                  className="w-full rounded-xl py-2.5 font-extrabold text-sm mt-2 disabled:opacity-60"
+                  style={{ background: "var(--surface-alt)", color: "var(--accent)" }}
+                >
+                  {recordBusy ? "Checking on Base…" : "Record this deployment"}
+                </button>
+              </div>
               {deployedPotAddress ? (
                 <p className="m-0 mt-2.5 text-sm leading-snug">
                   Pot contract live:{" "}
@@ -3576,6 +3849,11 @@ export function App() {
           </p>
         </section>
 
+        </div>
+
+        {/* ===== Standings tab: Social Credit Standings, weekly or all time ===== */}
+        <div style={{ display: activeTab === "standings" ? undefined : "none" }}>
+
         {/* Standings */}
         <section
           className="rounded-2xl p-3.5 mb-3"
@@ -3589,6 +3867,29 @@ export function App() {
           <p className="m-0 mb-2.5 text-sm" style={{ color: "var(--dim)" }}>
             The official* ranking of kindness. <i>*Not official. Not enforced. Pure bragging rights.</i>
           </p>
+          <div className="flex gap-1.5 mb-2.5" role="group" aria-label="Standings period">
+            {(
+              [
+                { id: "weekly", label: "Weekly" },
+                { id: "alltime", label: "All time" },
+              ] as const
+            ).map(({ id, label }) => (
+              <button
+                key={id}
+                type="button"
+                aria-pressed={standingsMode === id}
+                onClick={() => setStandingsMode(id)}
+                className="rounded-full px-3.5 py-1.5 text-sm font-bold"
+                style={{
+                  background: standingsMode === id ? "var(--accent)" : "var(--surface)",
+                  color: standingsMode === id ? "var(--on-accent)" : "var(--text)",
+                  border: `1px solid ${standingsMode === id ? "var(--accent)" : "var(--border)"}`,
+                }}
+              >
+                {label}
+              </button>
+            ))}
+          </div>
           {board.isPending ? (
             <p className="m-0 text-sm" style={{ color: "var(--dim)" }}>
               Loading the board…
@@ -3597,6 +3898,87 @@ export function App() {
             <p className="m-0 text-sm" style={{ color: "var(--danger)" }} role="alert">
               The board didn't load — pull to retry in a moment.
             </p>
+          ) : standingsMode === "weekly" ? (
+            weeklyStandings.length === 0 ? (
+              <p className="m-0 text-sm" style={{ color: "var(--dim)" }}>
+                No credits yet this week.
+              </p>
+            ) : (
+              <div>
+                {weeklyStandings.map((person, idx) => {
+                  const isMe =
+                    (fcUser && person.fid === fcUser.fid) ||
+                    (myPerson !== null && person.key === myPerson.key && myPerson.key !== "me");
+                  return (
+                    <div
+                      key={person.key}
+                      className="flex items-center gap-2.5 py-2"
+                      style={{
+                        borderTop: idx === 0 ? "none" : "1px solid var(--border)",
+                        background: isMe ? "var(--surface-alt)" : "transparent",
+                        borderRadius: isMe ? 10 : 0,
+                        paddingLeft: isMe ? 6 : 0,
+                        paddingRight: isMe ? 6 : 0,
+                      }}
+                    >
+                      <span
+                        className="w-[26px] h-[26px] flex-none rounded-full flex items-center justify-center text-xs font-extrabold"
+                        style={{
+                          background: idx < 3 ? "var(--gold-coin)" : "var(--bg)",
+                          color: idx < 3 ? "#5C3D00" : "var(--dim)",
+                        }}
+                      >
+                        {idx + 1}
+                      </span>
+                      <ProfileLink
+                        fid={person.fid}
+                        username={person.username}
+                        name={personName(person.displayName, person.username, person.fid)}
+                        className="flex items-center gap-2.5 flex-1 min-w-0"
+                      >
+                        <Avatar
+                          name={personName(person.displayName, person.username, person.fid)}
+                          pfpUrl={person.pfpUrl}
+                          size={34}
+                        />
+                        <span className="flex-1 min-w-0">
+                          <b
+                            className="block text-sm leading-snug"
+                            style={{
+                              whiteSpace: "nowrap",
+                              overflow: "hidden",
+                              textOverflow: "ellipsis",
+                            }}
+                          >
+                            {personName(person.displayName, person.username, person.fid)}
+                          </b>
+                          <span
+                            className="text-xs font-bold block leading-snug"
+                            style={{
+                              color: "var(--dim)",
+                              whiteSpace: "nowrap",
+                              overflow: "hidden",
+                              textOverflow: "ellipsis",
+                            }}
+                          >
+                            {person.received} received · {person.given} given
+                          </span>
+                        </span>
+                      </ProfileLink>
+                      <span className="text-right flex-none">
+                        <b className="block text-lg leading-none">+{person.gained}</b>
+                        <span
+                          className="text-[11px] font-extrabold uppercase"
+                          style={{ color: "var(--gold)", letterSpacing: "0.04em" }}
+                        >
+                          this week
+                        </span>
+                      </span>
+                    </div>
+                  );
+                })}
+              </div>
+            )
           ) : standings.length === 0 ? (
             <p className="m-0 text-sm" style={{ color: "var(--dim)" }}>
               No credits yet — the standings start with the first thank-you.
@@ -3640,10 +4022,25 @@ export function App() {
                         size={34}
                       />
                       <span className="flex-1 min-w-0">
-                        <b className="block text-sm leading-snug">
+                        <b
+                          className="block text-sm leading-snug"
+                          style={{
+                            whiteSpace: "nowrap",
+                            overflow: "hidden",
+                            textOverflow: "ellipsis",
+                          }}
+                        >
                           {personName(person.displayName, person.username, person.fid)}
                         </b>
-                        <span className="text-xs font-bold block leading-snug" style={{ color: "var(--dim)" }}>
+                        <span
+                          className="text-xs font-bold block leading-snug"
+                          style={{
+                            color: "var(--dim)",
+                            whiteSpace: "nowrap",
+                            overflow: "hidden",
+                            textOverflow: "ellipsis",
+                          }}
+                        >
                           {tierLabelAt(person.score)} · {person.received} received · {person.given} given
                         </span>
                       </span>
@@ -3807,8 +4204,8 @@ export function App() {
 
         </div>
 
-        {/* ===== Standings tab, part 2: Most thanked, after the standings ===== */}
-        <div style={{ display: activeTab === "standings" ? undefined : "none" }}>
+        {/* ===== Pot tab, part 2: Most thanked, below the pot card ===== */}
+        <div style={{ display: activeTab === "pot" ? undefined : "none" }}>
         {/* Most thanked this week */}
         <section
           className="rounded-2xl p-3.5 mb-3"
@@ -3819,24 +4216,52 @@ export function App() {
             <Heart size={16} strokeWidth={2.6} style={{ color: "var(--accent)" }} fill="currentColor" />
             Most thanked this week
           </h2>
-          <div className="flex flex-wrap gap-1.5">
+          <div>
             {mostThanked.length ? (
-              mostThanked.map((t) => (
-                <ProfileLink
+              mostThanked.map((t, idx) => (
+                <div
                   key={t.key}
-                  fid={t.fid}
-                  username={t.username}
-                  name={personName(t.displayName, t.username, t.fid)}
-                  className="inline-flex items-center gap-2 rounded-full pl-1 pr-3 py-1 text-sm font-bold"
-                  style={{ background: "var(--bg)", border: "1px solid var(--border)" }}
+                  className="flex items-center gap-2.5 py-2"
+                  style={{ borderTop: idx === 0 ? "none" : "1px solid var(--border)" }}
                 >
-                  <Avatar
+                  <ProfileLink
+                    fid={t.fid}
+                    username={t.username}
                     name={personName(t.displayName, t.username, t.fid)}
-                    pfpUrl={t.pfpUrl}
-                    size={24}
-                  />
-                  {personName(t.displayName, t.username, t.fid)} <b>×{t.count}</b>
-                </ProfileLink>
+                    className="flex items-center gap-2.5 flex-1 min-w-0"
+                  >
+                    <Avatar
+                      name={personName(t.displayName, t.username, t.fid)}
+                      pfpUrl={t.pfpUrl}
+                      size={34}
+                    />
+                    <span className="flex-1 min-w-0">
+                      <b
+                        className="block text-sm leading-snug"
+                        style={{
+                          whiteSpace: "nowrap",
+                          overflow: "hidden",
+                          textOverflow: "ellipsis",
+                        }}
+                      >
+                        {personName(t.displayName, t.username, t.fid)}
+                      </b>
+                      <span
+                        className="text-xs font-bold block leading-snug"
+                        style={{
+                          color: "var(--dim)",
+                          whiteSpace: "nowrap",
+                          overflow: "hidden",
+                          textOverflow: "ellipsis",
+                        }}
+                      >
+                        {t.count} received ·{" "}
+                        {t.fid !== null ? (mostThankedGiven.get(t.fid) ?? 0) : 0} given
+                      </span>
+                    </span>
+                  </ProfileLink>
+                  <b className="flex-none text-lg leading-none">×{t.count}</b>
+                </div>
               ))
             ) : (
               <span className="text-sm" style={{ color: "var(--dim)" }}>
@@ -3866,11 +4291,12 @@ export function App() {
         className="fixed bottom-0 inset-x-0 z-40 pb-safe"
         style={{ background: "var(--surface)", borderTop: "1px solid var(--border)" }}
       >
-        <div className="mx-auto max-w-[540px] grid grid-cols-3">
+        <div className="mx-auto max-w-[540px] grid grid-cols-4">
           {(
             [
               { id: "give", label: "Give", Icon: Heart },
               { id: "feed", label: "Feed", Icon: Rss },
+              { id: "pot", label: "Pot", Icon: Gift },
               { id: "standings", label: "Standings", Icon: Trophy },
             ] as const
           ).map(({ id, label, Icon }) => {
