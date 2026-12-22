@@ -399,13 +399,24 @@ async function watchReceipt(
 // contract splits the whole bucket 50/30/20 among the week's top 3
 // in a single transaction.
 //
-// KINDNESS_POT_CONTRACT_ADDRESS is the ONE place the deployed
-// contract's address goes. It stays EMPTY until Ben deploys
-// KindnessPot from his wallet and pastes the address here. While it
-// is empty — and before the escrow start the server reports — none
-// of the escrow UI renders and the pot card behaves exactly as it
-// did for week 1 (Ben-funded, paid manually).
+// The pot contract's address comes from one of two places: this
+// build-time constant (an override — set it and it always wins) or
+// the address the server reports as kindnessPot.contractAddress
+// after Ben deploys the contract from inside the app and the
+// server verifies the deployment (see setPotContractAddress
+// server-side). The constant stays EMPTY in normal operation.
+// While the effective address is empty — and before the escrow
+// start the server reports — none of the escrow UI renders and
+// the pot card behaves exactly as it did for week 1 (Ben-funded,
+// paid manually).
 export const KINDNESS_POT_CONTRACT_ADDRESS = "";
+// The KindnessPot creation bytecode, copied byte-exact from
+// contracts/KindnessPot.json's "bytecode" field (compiled from
+// contracts/KindnessPot.sol, solc 0.8.26). The in-app deploy panel
+// sends it as the data of a no-"to" eth_sendTransaction; the
+// constructor takes no arguments and the contract's owner becomes
+// the deploying wallet — permanently.
+export const KINDNESS_POT_BYTECODE = "0x60a0604052348015600e575f80fd5b50336080526080516109856100315f395f818160e8015261030f01526109855ff3fe608060405234801561000f575f80fd5b5060043610610060575f3560e01c80634ddaced21461006457806389a302711461009b5780638c590917146100ce5780638da5cb5b146100e3578063c979bf4e1461010a578063d861e76014610137575b5f80fd5b6100866100723660046107b4565b60016020525f908152604090205460ff1681565b60405190151581526020015b60405180910390f35b6100b673833589fcd6edb6e08f4c7c32d4f71b54bda0291381565b6040516001600160a01b039091168152602001610092565b6100e16100dc3660046107cb565b61014a565b005b6100b67f000000000000000000000000000000000000000000000000000000000000000081565b6101296101183660046107b4565b5f6020819052908152604090205481565b604051908152602001610092565b6100e16101453660046107eb565b610304565b5f8281526001602052604090205460ff16156101a65760405162461bcd60e51b81526020600482015260166024820152751dd9595ac8185b1c9958591e48199a5b985b1a5e995960521b60448201526064015b60405180910390fd5b5f81116101e65760405162461bcd60e51b815260206004820152600e60248201526d616d6f756e74206973207a65726f60901b604482015260640161019d565b6040516323b872dd60e01b81523360048201523060248201526044810182905273833589fcd6edb6e08f4c7c32d4f71b54bda02913906323b872dd906064016020604051808303815f875af1158015610241573d5f803e3d5ffd5b505050506040513d601f19601f820116820180604052508101906102659190610865565b6102a75760405162461bcd60e51b81526020600482015260136024820152721d1c985b9cd9995c919c9bdb4819985a5b1959606a1b604482015260640161019d565b5f82815260208190526040812080548392906102c490849061089f565b9091555050604051818152339083907fb2ed2e021651f85a4754a44651fc09ac5141bc0329ce4dfe8dd712a5d04a8b399060200160405180910390a35050565b336001600160a01b037f000000000000000000000000000000000000000000000000000000000000000016146103685760405162461bcd60e51b81526020600482015260096024820152683737ba1037bbb732b960b91b604482015260640161019d565b5f8381526001602052604090205460ff16156103ba5760405162461bcd60e51b8152602060048201526011602482015270185b1c9958591e48199a5b985b1a5e9959607a1b604482015260640161019d565b600181108015906103cc575060038111155b61040b5760405162461bcd60e51b815260206004820152601060248201526f6e65656420312d332077696e6e65727360801b604482015260640161019d565b5f838152600160208181526040808420805460ff1916909317909255828152818320805490849055825160608101845260328152601e928101929092526014928201929092529091805b848110156104f4575f868683818110610470576104706108b8565b905060200201602081019061048591906108cc565b6001600160a01b0316036104c95760405162461bcd60e51b815260206004820152600b60248201526a3d32b937903bb4b73732b960a91b604482015260640161019d565b8281600381106104db576104db6108b8565b60200201516104ea908361089f565b9150600101610455565b505f8467ffffffffffffffff81111561050f5761050f6108f2565b604051908082528060200260200182016040528015610538578160200160208202803683370190505b5090505f60015b868110156105c0578385826003811061055a5761055a6108b8565b60200201516105699088610906565b610573919061091d565b838281518110610585576105856108b8565b6020026020010181815250508281815181106105a3576105a36108b8565b6020026020010151826105b6919061089f565b915060010161053f565b506105cb818661093c565b825f815181106105dd576105dd6108b8565b6020026020010181815250505f5b868110156107a9575f838281518110610606576106066108b8565b6020026020010151111561071e5773833589fcd6edb6e08f4c7c32d4f71b54bda0291363a9059cbb898984818110610640576106406108b8565b905060200201602081019061065591906108cc565b858481518110610667576106676108b8565b60200260200101516040518363ffffffff1660e01b81526004016106a09291906001600160a01b03929092168252602082015260400190565b6020604051808303815f875af11580156106bc573d5f803e3d5ffd5b505050506040513d601f19601f820116820180604052508101906106e09190610865565b61071e5760405162461bcd60e51b815260206004820152600f60248201526e1d1c985b9cd9995c8819985a5b1959608a1b604482015260640161019d565b878782818110610730576107306108b8565b905060200201602081019061074591906108cc565b6001600160a01b0316897f452cb25970cfe5ad31830fa6a9e619730ca09a0c34ef250fac183f1f519691f6858481518110610782576107826108b8565b602002602001015160405161079991815260200190565b60405180910390a36001016105eb565b505050505050505050565b5f602082840312156107c4575f80fd5b5035919050565b5f80604083850312156107dc575f80fd5b50508035926020909101359150565b5f805f604084860312156107fd575f80fd5b83359250602084013567ffffffffffffffff81111561081a575f80fd5b8401601f8101861361082a575f80fd5b803567ffffffffffffffff811115610840575f80fd5b8660208260051b8401011115610854575f80fd5b939660209190910195509293505050565b5f60208284031215610875575f80fd5b81518015158114610884575f80fd5b9392505050565b634e487b7160e01b5f52601160045260245ffd5b808201808211156108b2576108b261088b565b92915050565b634e487b7160e01b5f52603260045260245ffd5b5f602082840312156108dc575f80fd5b81356001600160a01b0381168114610884575f80fd5b634e487b7160e01b5f52604160045260245ffd5b80820281158282048414176108b2576108b261088b565b5f8261093757634e487b7160e01b5f52601260045260245ffd5b500490565b818103818111156108b2576108b261088b56fea2646970667358221220f72028d695d4b9c2002f81fb995ef7c73339cdf15b466f4d166b5289c8743b9664736f6c634300081a0033";
 // The contract's owner: Ben's verified Farcaster wallet, the address
 // he deploys from. The finalize flow warns plainly when the connected
 // wallet is a different one (the contract would reject the payout).
@@ -438,10 +449,10 @@ async function baseRpcCall(method: string, params: unknown[]): Promise<unknown> 
 }
 
 // The contract's USDC balance for one weekId (6-decimal units).
-async function readPotBalance(weekIdSec: number): Promise<bigint> {
+async function readPotBalance(weekIdSec: number, potAddress: string): Promise<bigint> {
   const result = await baseRpcCall("eth_call", [
     {
-      to: KINDNESS_POT_CONTRACT_ADDRESS,
+      to: potAddress,
       data: `${POT_BALANCE_SELECTOR}${pad64(weekIdSec.toString(16))}`,
     },
     "latest",
@@ -453,11 +464,11 @@ async function readPotBalance(weekIdSec: number): Promise<bigint> {
 }
 
 // How much USDC the pot contract may already pull from this wallet.
-async function readUsdcAllowance(owner: string): Promise<bigint> {
+async function readUsdcAllowance(owner: string, potAddress: string): Promise<bigint> {
   const result = await baseRpcCall("eth_call", [
     {
       to: USDC_BASE,
-      data: `${USDC_ALLOWANCE_SELECTOR}${pad64(owner.toLowerCase().replace(/^0x/, ""))}${pad64(KINDNESS_POT_CONTRACT_ADDRESS.toLowerCase().replace(/^0x/, ""))}`,
+      data: `${USDC_ALLOWANCE_SELECTOR}${pad64(owner.toLowerCase().replace(/^0x/, ""))}${pad64(potAddress.toLowerCase().replace(/^0x/, ""))}`,
     },
     "latest",
   ]);
@@ -1146,6 +1157,208 @@ export function App() {
     setFinStatus({ msg, isErr });
   }
 
+  // ----- Pot contract deployment (owner only, one-time) -----
+  // Ben's pot wallet lives only inside his Farcaster wallet, so
+  // the KindnessPot contract is deployed from inside the app: the
+  // setup panel on the pot card (rendered only for fid 3354673
+  // while no contract address exists) sends the creation bytecode
+  // as a no-"to" transaction from the connected wallet, waits for
+  // the receipt's contractAddress, and records it through
+  // setPotContractAddress (the server re-verifies the receipt on
+  // Base before storing). The panel is NOT gated on the Dec 28
+  // escrow start — the contract has to exist before contributions
+  // can open — but deploying changes nothing else: contribute and
+  // finalize still wait for an address AND the gate.
+  const [deployStatus, setDeployStatus] = useState<{ msg: ReactNode; isErr: boolean } | null>(null);
+  const [deployBusy, setDeployBusy] = useState(false);
+  const [deploySlow, setDeploySlow] = useState(false);
+  const [deployedPotAddress, setDeployedPotAddress] = useState<string | null>(null);
+
+  function sayDeploy(msg: ReactNode, isErr = false) {
+    setDeployStatus({ msg, isErr });
+  }
+
+  function cancelDeployWait() {
+    potCancelledRef.current.add(potAttemptRef.current);
+    if (potSlowTimerRef.current) {
+      clearTimeout(potSlowTimerRef.current);
+      potSlowTimerRef.current = null;
+    }
+    setDeploySlow(false);
+    setDeployBusy(false);
+    sayDeploy(
+      "Stopped waiting on screen — but your wallet may still complete this deployment. If it does, the contract exists on Base; check your wallet before trying again so you don't deploy a second one.",
+    );
+  }
+
+  async function deployPotContract() {
+    setDeployBusy(true);
+    setDeployStatus(null);
+    try {
+      let provider: EthProvider;
+      let account: string;
+      if (walletAccount) {
+        const p = await getEthereumProvider();
+        if (!p)
+          throw new Error(
+            "No wallet found. Open this app inside Farcaster to use your Farcaster wallet, or open it in a browser with a wallet like MetaMask, Coinbase Wallet, or Rabby.",
+          );
+        provider = p;
+        account = walletAccount;
+      } else {
+        const connected = await connectPotWallet(sayDeploy);
+        if (!connected) {
+          setDeployBusy(false);
+          return;
+        }
+        provider = connected.provider;
+        account = connected.account;
+      }
+      await ensureBase(provider);
+      // The guard that matters: the contract's owner is permanently
+      // the wallet that deploys it, and only the owner can finalize
+      // weeks. Deploying from any wallet but Ben's pot wallet would
+      // strand the pot forever — so a different connected account
+      // stops here, before anything is sent.
+      if (account.toLowerCase() !== KINDNESS_POT_OWNER_ADDRESS.toLowerCase()) {
+        sayDeploy(
+          `This wallet is ${account} — the pot contract must be deployed from ${KINDNESS_POT_OWNER_ADDRESS}. The contract's owner is set forever at deployment and only the owner can finalize weeks, so nothing was sent. Connect the 0x222f…3969 wallet and try again.`,
+          true,
+        );
+        setDeployBusy(false);
+        return;
+      }
+      sayDeploy(
+        "Opening your wallet — confirm the deployment there. Nothing is created until you approve it.",
+      );
+      // A contract deployment is a transaction with no "to": the
+      // data IS the creation bytecode, and the receipt names the
+      // new contract's address.
+      const hash = await runPotTx(
+        provider,
+        { from: account, data: KINDNESS_POT_BYTECODE },
+        sayDeploy,
+        setDeploySlow,
+      );
+      sayDeploy(
+        <>
+          Deployment submitted — waiting for Base to confirm and reveal the contract
+          address.{" "}
+          <a
+            href={`https://basescan.org/tx/${hash}`}
+            target="_blank"
+            rel="noopener noreferrer"
+            className="underline font-bold"
+          >
+            Track it on Basescan
+          </a>
+        </>,
+      );
+      // Poll the wallet provider for the receipt until it names the
+      // deployed contract (the watchReceipt pattern, extended to
+      // return the address instead of just the outcome).
+      let contractAddress: string | null = null;
+      let deployFailed = false;
+      for (let tries = 0; tries < 40; tries++) {
+        try {
+          const receipt = (await provider.request({
+            method: "eth_getTransactionReceipt",
+            params: [hash],
+          })) as { status?: string; contractAddress?: string | null } | null;
+          if (receipt) {
+            if (
+              receipt.status === "0x1" &&
+              typeof receipt.contractAddress === "string" &&
+              receipt.contractAddress
+            ) {
+              contractAddress = receipt.contractAddress;
+            } else {
+              deployFailed = true;
+            }
+            break;
+          }
+        } catch {
+          // keep polling
+        }
+        await new Promise((resolve) => setTimeout(resolve, 2500));
+      }
+      if (deployFailed) {
+        sayDeploy(
+          "That deployment transaction failed on Base, so no contract was created and nothing was saved.",
+          true,
+        );
+        setDeployBusy(false);
+        return;
+      }
+      if (!contractAddress) {
+        sayDeploy(
+          <>
+            Still waiting for confirmation on Base — the deployment was submitted but
+            hasn't confirmed yet. Check it on{" "}
+            <a
+              href={`https://basescan.org/tx/${hash}`}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="underline font-bold"
+            >
+              Basescan
+            </a>{" "}
+            before trying again, so you don't deploy a second contract.
+          </>,
+          true,
+        );
+        setDeployBusy(false);
+        return;
+      }
+      // The contract exists; record it so the app knows where the
+      // pot lives. The server re-verifies the deployment receipt
+      // before storing — and a recording failure never pretends the
+      // deployment didn't happen.
+      setDeployedPotAddress(contractAddress);
+      try {
+        const auth = await buildAuth();
+        if (!auth) throw new Error("no verified Farcaster sign-in in this view");
+        await api.setPotContractAddress({ auth, address: contractAddress, txHash: hash });
+        sayDeploy(
+          <>
+            Pot contract live: {contractAddress}. Contributions open Monday, Dec 28 — the
+            pot card switches to the on-chain pot then.{" "}
+            <a
+              href={`https://basescan.org/address/${contractAddress}`}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="underline font-bold"
+            >
+              View on Basescan
+            </a>
+          </>,
+        );
+        invalidate();
+      } catch (error) {
+        sayDeploy(
+          <>
+            The contract deployed on Base at {contractAddress}, but recording it in the
+            app failed: {error instanceof Error ? error.message : "unknown error"}. The
+            contract is live — keep this address and don't deploy again; a second
+            deployment would create a second contract.
+          </>,
+          true,
+        );
+      }
+    } catch (e) {
+      const walletMsg = walletErrorMessage(e);
+      sayDeploy(
+        walletMsg
+          ? `The deployment didn't go through — ${walletMsg}`
+          : "The deployment didn't go through — your wallet declined it or the network hiccuped. No contract was created.",
+        true,
+      );
+    } finally {
+      setDeployBusy(false);
+      setDeploySlow(false);
+    }
+  }
+
   useEffect(() => {
     try {
       if (pendingPot) {
@@ -1418,7 +1631,7 @@ export function App() {
       // allowance that already covers the amount skips the approval.
       let allowance: bigint | null = null;
       try {
-        allowance = await readUsdcAllowance(account);
+        allowance = await readUsdcAllowance(account, potContractAddress);
       } catch {
         allowance = null; // a failed read doesn't block — the wallet will say so
       }
@@ -1427,7 +1640,7 @@ export function App() {
           "First, approve the pot contract to pull your USDC — confirm the approval in your wallet.",
         );
         const approveData =
-          `${USDC_APPROVE_SELECTOR}${pad64(KINDNESS_POT_CONTRACT_ADDRESS.toLowerCase().replace(/^0x/, ""))}${pad64(amountUnits.toString(16))}`;
+          `${USDC_APPROVE_SELECTOR}${pad64(potContractAddress.toLowerCase().replace(/^0x/, ""))}${pad64(amountUnits.toString(16))}`;
         const approveHash = await runPotTx(
           provider,
           { from: account, to: USDC_BASE, data: approveData },
@@ -1462,7 +1675,7 @@ export function App() {
         `${POT_CONTRIBUTE_SELECTOR}${pad64(weekId.toString(16))}${pad64(amountUnits.toString(16))}`;
       const hash = await runPotTx(
         provider,
-        { from: account, to: KINDNESS_POT_CONTRACT_ADDRESS, data: contributeData },
+        { from: account, to: potContractAddress, data: contributeData },
         sayPot,
         setPotSlow,
       );
@@ -1558,7 +1771,7 @@ export function App() {
         }
         winners.push({ fid: leader.fid, name, username: leader.username, address });
       }
-      const total = await readPotBalance(lw.weekId);
+      const total = await readPotBalance(lw.weekId, potContractAddress);
       if (total === 0n) {
         sayFin(
           "The pot contract holds 0 USDC for that week — finalizing now would pay out nothing. Contribute to that week's bucket first if it should hold the seed.",
@@ -1618,7 +1831,7 @@ export function App() {
       );
       const hash = await runPotTx(
         provider,
-        { from: account, to: KINDNESS_POT_CONTRACT_ADDRESS, data },
+        { from: account, to: potContractAddress, data },
         sayFin,
         setFinSlow,
       );
@@ -1938,13 +2151,21 @@ export function App() {
     : "";
   const kindnessPot = board.data?.kindnessPot ?? null;
   const potLeaders = kindnessPot?.leaders ?? [];
-  // Escrow mode: the contract address is set AND the week-2 gate
-  // (Monday, Dec 28, 2026, 00:00 Asia/Almaty — the instant the
-  // server reports as escrowStartsAt, computed server-side with the
-  // pot's own calendar helpers) has passed. Outside escrow mode
-  // nothing about the pot card changes.
+  // The effective pot contract address: the build-time constant
+  // when it is set (an override), otherwise the address the server
+  // stored after Ben's in-app deployment and reports on the board.
+  // Empty until one of the two provides it.
+  const potContractAddress =
+    KINDNESS_POT_CONTRACT_ADDRESS !== ""
+      ? KINDNESS_POT_CONTRACT_ADDRESS
+      : (kindnessPot?.contractAddress ?? "");
+  // Escrow mode: an effective contract address exists AND the
+  // week-2 gate (Monday, Dec 28, 2026, 00:00 Asia/Almaty — the
+  // instant the server reports as escrowStartsAt, computed
+  // server-side with the pot's own calendar helpers) has passed.
+  // Outside escrow mode nothing about the pot card changes.
   const escrowActive =
-    KINDNESS_POT_CONTRACT_ADDRESS !== "" &&
+    potContractAddress !== "" &&
     kindnessPot !== null &&
     Date.now() >= Date.parse(kindnessPot.escrowStartsAt);
   const isPotOwner = fcUser?.fid === 3354673;
@@ -1952,7 +2173,7 @@ export function App() {
   // contract with a public-RPC eth_call — no wallet needed to read.
   const potBalanceQuery = useQuery({
     queryKey: ["potBalance", kindnessPot?.weekId ?? 0],
-    queryFn: () => readPotBalance(kindnessPot!.weekId),
+    queryFn: () => readPotBalance(kindnessPot!.weekId, potContractAddress),
     enabled: escrowActive && kindnessPot !== null,
     refetchInterval: 30000,
   });
@@ -2705,8 +2926,10 @@ export function App() {
             Week 1 (Dec 21–27, 2026): display only — the app never
             custodies money; the owner pays winners manually with
             the tip feature. From week 2 (Dec 28, 2026) in escrow
-            mode (KINDNESS_POT_CONTRACT_ADDRESS set + the gate
-            passed) the card additionally shows the live on-chain
+            mode (an effective contract address — the build-time
+            constant or the server-stored one from Ben's in-app
+            deployment — plus the gate passed) the card additionally
+            shows the live on-chain
             pot total, the contributor list, the contribute flow,
             and the owner's finalize panel — the money itself lives
             in the KindnessPot contract, never in the app. Ranking
@@ -3235,6 +3458,109 @@ export function App() {
                   ) : null}
                 </>
               )}
+            </div>
+          ) : null}
+
+          {/* ===== Pot contract setup (owner only, one-time).
+              Renders only for Ben (fid 3354673) while no effective
+              contract address exists, and only once the board has
+              loaded (so a stored address is never missed). Not
+              gated on the Dec 28 escrow start: the contract has to
+              exist before contributions can open. Everyone else —
+              and Ben once the address is set — never sees this. ===== */}
+          {isPotOwner && kindnessPot !== null && potContractAddress === "" ? (
+            <div
+              className="mt-3 rounded-xl px-3 py-3"
+              style={{ background: "var(--bg)" }}
+              aria-label="Set up the pot contract"
+            >
+              <p className="m-0 text-sm font-extrabold">Set up the on-chain pot (one-time)</p>
+              <p className="m-0 mt-0.5 text-sm leading-snug" style={{ color: "var(--dim)" }}>
+                This is a one-time setup. Tapping Deploy creates the KindnessPot escrow
+                contract on Base from your connected wallet. That wallet becomes the
+                contract's permanent owner — and the only one that can finalize each
+                week — so it has to be your pot wallet, 0x222f…3969. Contributions open
+                Monday, Dec 28, once the contract is live.
+              </p>
+              <div className="flex items-center gap-2.5 mt-3">
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (!walletAccount) void connectPotWallet(sayDeploy);
+                    else void refreshBalances();
+                  }}
+                  className="rounded-xl px-3.5 py-2 font-extrabold text-sm"
+                  style={{
+                    background: walletAccount ? "var(--surface-alt)" : "var(--accent)",
+                    color: walletAccount ? "var(--text)" : "var(--on-accent)",
+                  }}
+                >
+                  {walletAccount ? "Wallet connected" : "Connect wallet"}
+                </button>
+                {walletAccount ? (
+                  <span className="text-sm font-bold" style={{ color: "var(--dim)" }}>
+                    {shortAddr(walletAccount)}
+                  </span>
+                ) : null}
+              </div>
+              {walletAccount &&
+              walletAccount.toLowerCase() !== KINDNESS_POT_OWNER_ADDRESS.toLowerCase() ? (
+                <p
+                  className="m-0 mt-2 rounded-xl px-3 py-2.5 text-sm font-bold"
+                  style={{ background: "var(--danger-soft)", color: "var(--danger)" }}
+                  role="alert"
+                >
+                  The connected wallet ({shortAddr(walletAccount)}) isn't the pot wallet
+                  (0x222f…3969). Deploying from it would make it the contract's permanent
+                  owner — connect 0x222f…3969 before deploying.
+                </p>
+              ) : null}
+              <button
+                type="button"
+                onClick={() => void deployPotContract()}
+                disabled={deployBusy}
+                className="w-full rounded-xl py-3 font-extrabold text-[15px] mt-3 disabled:opacity-60"
+                style={{ background: "var(--gold-coin)", color: "#3D2A00" }}
+              >
+                {deployBusy ? "Working with your wallet…" : "Deploy the pot contract"}
+              </button>
+              {deployBusy && deploySlow ? (
+                <button
+                  type="button"
+                  onClick={cancelDeployWait}
+                  className="w-full rounded-xl py-2.5 font-extrabold text-sm mt-2"
+                  style={{ background: "var(--surface-alt)", color: "var(--accent)" }}
+                >
+                  Cancel waiting
+                </button>
+              ) : null}
+              {deployedPotAddress ? (
+                <p className="m-0 mt-2.5 text-sm leading-snug">
+                  Pot contract live:{" "}
+                  <span className="font-mono font-bold">{deployedPotAddress}</span>{" "}
+                  <a
+                    href={`https://basescan.org/address/${deployedPotAddress}`}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="inline-flex items-center gap-1 underline font-bold"
+                    style={{ color: "var(--accent)" }}
+                  >
+                    View on Basescan <ExternalLink size={11} />
+                  </a>
+                </p>
+              ) : null}
+              {deployStatus ? (
+                <div
+                  role="status"
+                  className="mt-3 rounded-xl px-3 py-2.5 text-sm leading-snug"
+                  style={{
+                    background: deployStatus.isErr ? "var(--danger-soft)" : "var(--gold-soft)",
+                    color: deployStatus.isErr ? "var(--danger)" : "var(--text)",
+                  }}
+                >
+                  {deployStatus.msg}
+                </div>
+              ) : null}
             </div>
           ) : null}
 

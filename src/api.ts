@@ -5,7 +5,8 @@
 // surface — api.getBoard({}), api.searchUsers({ query }),
 // api.getRecipientWallets({ fid }), api.giveCredit({...}),
 // api.recordTip({...}), api.backfillVerifiedTips({}),
-// api.recordPotContribution({...}), api.markPotFinalized({...}) —
+// api.recordPotContribution({...}), api.markPotFinalized({...}),
+// api.setPotContractAddress({...}) —
 // implemented as a POST to /api/actions with
 // { action, args }. Response shapes are identical to the artifact's
 // server actions (see server/src/actions.ts, the canonical TypeScript
@@ -90,7 +91,11 @@ export interface Board {
   // escrow week — its top 3 by the same ranking plus its
   // finalization record when the owner has finalized it on-chain —
   // and null before the first escrow week has ended.
+  // contractAddress is the KindnessPot escrow contract's address
+  // once the owner has deployed it in-app and the server has
+  // verified and stored it — null until then.
   kindnessPot: {
+    contractAddress: string | null;
     totalUsdc: number;
     prizesUsdc: number[];
     weekStart: string;
@@ -232,4 +237,17 @@ export const api = {
     txHash: string;
     winners: { fid: number; address: string; amountUsdc: string }[];
   }) => call<{ ok: true; duplicate: boolean }>("markPotFinalized", args),
+  // Stores the KindnessPot contract's address after the owner's
+  // in-app deployment (owner only, fid 3354673 — enforced
+  // server-side from the verified token, and the server verifies
+  // the deployment receipt on Base before storing).
+  setPotContractAddress: (args: {
+    auth: { token: string };
+    address: string;
+    txHash: string;
+  }) =>
+    call<{ ok: true; duplicate: boolean; contractAddress: string }>(
+      "setPotContractAddress",
+      args,
+    ),
 };
