@@ -11,7 +11,8 @@ import fs from "node:fs";
 //   POST /api/actions { action: "getBoard" | "searchUsers" |
 //                       "getRecipientWallets" | "giveCredit" |
 //                       "recordTip" | "backfillVerifiedTips" |
-//                       "recordPotContribution" | "markPotFinalized",
+//                       "recordPotContribution" | "markPotFinalized" |
+//                       "setPotContractAddress",
 //                       args: {...} }
 //
 // The board is shared: every credit lives in one server-side store, so
@@ -89,6 +90,18 @@ import fs from "node:fs";
 // amounts are stored in doc.potFinalizations so the card can show
 // "Paid out on-chain". Week 1 (Dec 21–27, 2026) is untouched by all
 // of this: Ben-funded, paid manually, exactly as announced.
+// setPotContractAddress is the one-time setup that turns the
+// escrow on: Ben deploys KindnessPot from his wallet inside the
+// mini app (his pot wallet lives only in his Farcaster wallet, so
+// there is no external deploy step), then the client reports the
+// deployment transaction here. Only the pot owner (fid 3354673,
+// from the verified token) can call it; the server verifies on
+// Base — via the public RPC's eth_getTransactionReceipt — that
+// the transaction really deployed a contract at the submitted
+// address before storing it as doc.potContractAddress, and
+// buildBoard returns it as kindnessPot.contractAddress. Once set
+// it cannot be changed through the API: the same address again is
+// an idempotent success, a different one is rejected.
 //
 // Notifications: notification tokens live in the same JSON doc
 // (doc.notificationTokens, keyed by fid). api/webhook.js receives the
@@ -317,7 +330,14 @@ function sanitizeEthAddresses(raw) {
 }
 
 function seed() {
-  return { credits: [], seq: 0, notificationTokens: {}, potFinalizations: [] };
+  return {
+    credits: [],
+    seq: 0,
+    notificationTokens: {},
+    potFinalizations: [],
+    potContractAddress: null,
+    potContractTxHash: null
+  };
 }
 
 // Older stored docs predate notifications — fill in any missing
@@ -330,6 +350,8 @@ function normalizeDoc(doc) {
     doc.notificationTokens = {};
   }
   if (!Array.isArray(doc.potFinalizations)) doc.potFinalizations = [];
+  if (typeof doc.potContractAddress !== "string") doc.potContractAddress = null;
+  if (typeof doc.potContractTxHash !== "string") doc.potContractTxHash = null;
   return doc;
 }
 
@@ -953,6 +975,7 @@ function buildBoard(doc) {
       usdcTotal: formatTipUnits(communityUsdc)
     },
     kindnessPot: {
+      contractAddress: doc.potContractAddress || null,
       totalUsdc: WEEKLY_KINDNESS_POT_USDC,
       prizesUsdc: potPrizesUsdc,
       weekStart: new Date(potWeek.startMs).toISOString(),
@@ -1570,6 +1593,96 @@ async function markPotFinalized(args) {
   return { ok: true, duplicate: false };
 }
 
+// ---------- pot contract setup (one-time) ----------
+// Public Base RPC — used server-side for exactly one thing:
+// verifying a KindnessPot deployment receipt before its address
+// is stored (setPotContractAddress). Everything else on-chain
+// stays with the client's wallet provider, as before.
+const BASE_RPC_URL = "https://mainnet.base.org";
+
+async function baseRpc(method, params) {
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), 5000);
+  try {
+    const res = await fetch(BASE_RPC_URL, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }),
+      signal: ctrl.signal
+    });
+    if (!res.ok) throw new Error("Base RPC answered " + res.status);
+    const data = await res.json();
+    if (data.error) throw new Error(data.error.message || "Base RPC error");
+    return data.result !== undefined && data.result !== null ? data.result : null;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+// Stores the KindnessPot escrow contract's address after the pot
+// owner deploys it from his wallet inside the mini app. Mirrors
+// the artifact's setPotContractAddress 1:1: only the pot owner
+// (fid 3354673, from the verified token); the address is verified
+// against the deployment transaction's receipt on Base before
+// anything is stored; once set it cannot be replaced — the same
+// address again succeeds idempotently, a different one rejects.
+async function setPotContractAddress(args) {
+  const address = typeof args.address === "string" ? args.address : "";
+  if (!/^0x[0-9a-fA-F]{40}$/.test(address)) {
+    throw new Error("That contract address doesn't look right.");
+  }
+  const txHash = typeof args.txHash === "string" ? args.txHash : "";
+  if (!/^0x[0-9a-fA-F]{64}$/.test(txHash)) {
+    throw new Error("That transaction hash doesn't look right.");
+  }
+
+  const caller = await resolveCaller(args.auth);
+  if (caller.fid !== POT_OWNER_FID) {
+    throw new Error("Only the pot owner can set the pot contract address.");
+  }
+  const doc = await loadDoc();
+  normalizeDoc(doc);
+
+  if (doc.potContractAddress) {
+    if (doc.potContractAddress.toLowerCase() === address.toLowerCase()) {
+      return { ok: true, duplicate: true, contractAddress: doc.potContractAddress };
+    }
+    throw new Error("A pot contract is already set — it can't be replaced from the app.");
+  }
+
+  // Verify the deployment on Base before storing anything: the
+  // receipt for the submitted transaction must exist, must have
+  // succeeded, and must name the submitted address as the
+  // contract it created. Anything else — a plain transfer, a
+  // failed deployment, a hash that isn't mined yet — stores
+  // nothing.
+  let receipt = null;
+  try {
+    receipt = await baseRpc("eth_getTransactionReceipt", [txHash]);
+  } catch (e) {
+    receipt = null;
+  }
+  const deployedAddress =
+    receipt && typeof receipt.contractAddress === "string"
+      ? receipt.contractAddress
+      : null;
+  if (
+    !receipt ||
+    receipt.status !== "0x1" ||
+    deployedAddress === null ||
+    deployedAddress.toLowerCase() !== address.toLowerCase()
+  ) {
+    throw new Error(
+      "That deployment couldn't be verified on Base — the transaction receipt doesn't name this contract address. Nothing was saved."
+    );
+  }
+
+  doc.potContractAddress = address;
+  doc.potContractTxHash = txHash.toLowerCase();
+  await saveDoc(doc);
+  return { ok: true, duplicate: false, contractAddress: address };
+}
+
 // ---------- handler ----------
 export default async (req, res) => {
   try {
@@ -1609,6 +1722,9 @@ export default async (req, res) => {
     }
     if (action === "markPotFinalized") {
       return res.status(200).json(await markPotFinalized(args));
+    }
+    if (action === "setPotContractAddress") {
+      return res.status(200).json(await setPotContractAddress(args));
     }
     return res.status(400).json({ error: "Unknown action." });
   } catch (e) {
