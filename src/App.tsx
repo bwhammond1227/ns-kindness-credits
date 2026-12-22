@@ -384,23 +384,40 @@ function walletErrorMessage(e: unknown): string | null {
   return msg.length > 240 ? `${msg.slice(0, 240)}…` : msg;
 }
 
-// Polls the wallet provider for the transaction receipt. Resolves true
-// only when the receipt exists with a success status — a tip counts
-// toward the score only after this comes back true.
+// Polls for the transaction receipt from BOTH the wallet provider
+// and the public Base RPC; a receipt from either source settles the
+// outcome. The second source matters: the Farcaster wallet provider
+// has failed to hand back receipts for transactions that confirmed
+// on-chain (Ben's first pot contribution stalled exactly there —
+// the approve landed, the receipt never arrived through the wallet,
+// and the contribution was never sent). The public RPC reads the
+// same chain with no wallet in the middle. Resolves "success" only
+// when a receipt exists with a success status — a tip or
+// contribution counts toward the score only after that.
 async function watchReceipt(
   provider: EthProvider,
   hash: string,
 ): Promise<"success" | "failed" | "timeout"> {
   for (let tries = 0; tries < 40; tries++) {
+    let receipt: { status?: string } | null = null;
     try {
-      const receipt = (await provider.request({
+      receipt = (await provider.request({
         method: "eth_getTransactionReceipt",
         params: [hash],
       })) as { status?: string } | null;
-      if (receipt) return receipt.status === "0x1" ? "success" : "failed";
     } catch {
-      // keep polling
+      // fall through to the public RPC
     }
+    if (!receipt) {
+      try {
+        receipt = (await baseRpcCall("eth_getTransactionReceipt", [hash])) as {
+          status?: string;
+        } | null;
+      } catch {
+        // keep polling
+      }
+    }
+    if (receipt) return receipt.status === "0x1" ? "success" : "failed";
     await new Promise((resolve) => setTimeout(resolve, 2500));
   }
   return "timeout";
@@ -854,6 +871,14 @@ export function App() {
   // ----- on-chain tip (own state — sending a credit never resets it) -----
   const [tipOpen, setTipOpen] = useState(false);
   const [walletAccount, setWalletAccount] = useState<string | null>(null);
+  // Automatic wallet connect inside a Farcaster client (see the
+  // auto-connect effect further down): the host already knows the
+  // user's wallet, so the account is requested on its own the first
+  // time a wallet section opens. walletAutoFailed flips the wallet
+  // sections back to their manual Connect button when that automatic
+  // request fails or is declined — it is never retried on its own.
+  const [walletAutoFailed, setWalletAutoFailed] = useState(false);
+  const autoConnectTriedRef = useRef(false);
   const [tipToken, setTipToken] = useState<"ETH" | "USDC">("USDC");
   const [tipPreset, setTipPreset] = useState("5");
   const [tipCustom, setTipCustom] = useState("");
@@ -1563,6 +1588,99 @@ export function App() {
       );
       return null;
     }
+  }
+
+  // The automatic counterpart to connectWallet / connectPotWallet:
+  // same provider, same account state, same balance read — but
+  // silent. Inside a Farcaster client the host already knows the
+  // user's wallet, so the account can be requested without a tap.
+  // A failure posts nothing to any status line; it only sets
+  // walletAutoFailed, which brings the manual Connect button back
+  // in the wallet sections as the retry.
+  async function autoConnectWallet(): Promise<void> {
+    try {
+      const provider = await getEthereumProvider();
+      if (!provider) {
+        setWalletAutoFailed(true);
+        return;
+      }
+      const accounts = (await provider.request({ method: "eth_requestAccounts" })) as string[];
+      const account = accounts?.[0];
+      if (!account) {
+        setWalletAutoFailed(true);
+        return;
+      }
+      setWalletAccount(account);
+      void refreshBalances(provider, account);
+    } catch {
+      setWalletAutoFailed(true);
+    }
+  }
+
+  // First time a wallet-dependent section opens inside a Farcaster
+  // client with no account connected — the tip form opening, or the
+  // Pot tab (contribute + owner panels) becoming active — request
+  // the account automatically, once. The tried-ref is the
+  // once-only guard: a failed or declined request never loops; it
+  // flips walletAutoFailed and the manual button takes over.
+  // Outside a Farcaster client (fcUser null) nothing fires and the
+  // manual button stays exactly as it was.
+  const walletSectionOpen = tipOpen || activeTab === "pot";
+  useEffect(() => {
+    if (!fcUser) return;
+    if (walletAccount) return;
+    if (!walletSectionOpen) return;
+    if (autoConnectTriedRef.current) return;
+    autoConnectTriedRef.current = true;
+    void autoConnectWallet();
+    // autoConnectWallet is intentionally not a dep: the tried-ref
+    // is the guard, not the effect's dependency list.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [fcUser, walletAccount, walletSectionOpen]);
+
+  // The connect control shared by the three wallet sections (tip
+  // form, contribute panel, pot-contract setup panel). Connected:
+  // the "Wallet connected" button (a tap re-reads balances) plus
+  // the short address — unchanged. Not connected inside a Farcaster
+  // client: passive "Connecting wallet…" text while the automatic
+  // request runs — no button to tap. Not connected anywhere else
+  // (plain web, or the automatic request failed): the manual
+  // Connect button, exactly as before.
+  function walletConnectControl(onConnect: () => void) {
+    if (!walletAccount && fcUser && !walletAutoFailed) {
+      return (
+        <span
+          className="rounded-xl px-3.5 py-2 font-extrabold text-sm"
+          style={{ color: "var(--dim)" }}
+          role="status"
+        >
+          Connecting wallet…
+        </span>
+      );
+    }
+    return (
+      <>
+        <button
+          type="button"
+          onClick={() => {
+            if (!walletAccount) onConnect();
+            else void refreshBalances();
+          }}
+          className="rounded-xl px-3.5 py-2 font-extrabold text-sm"
+          style={{
+            background: walletAccount ? "var(--surface-alt)" : "var(--accent)",
+            color: walletAccount ? "var(--text)" : "var(--on-accent)",
+          }}
+        >
+          {walletAccount ? "Wallet connected" : "Connect wallet"}
+        </button>
+        {walletAccount ? (
+          <span className="text-sm font-bold" style={{ color: "var(--dim)" }}>
+            {shortAddr(walletAccount)}
+          </span>
+        ) : null}
+      </>
+    );
   }
 
   // Sends one wallet transaction for a pot flow with the tip flow's
@@ -2457,22 +2575,31 @@ export function App() {
     <div className="min-h-screen" style={{ background: "var(--bg)", color: "var(--text)" }}>
       <SafeAreaTopScrim />
       <div className="mx-auto max-w-[540px] px-4 pt-4 pb-36">
-        {/* Header — compact, as in v1's final layout */}
-        <header className="mb-3">
-          <p
-            className="text-xs font-bold uppercase m-0 mb-1"
-            style={{ color: "var(--accent)", letterSpacing: "0.06em" }}
-          >
-            Network School · Astana
-          </p>
-          <h1 className="text-2xl font-extrabold m-0 mb-1" style={{ letterSpacing: "-0.02em" }}>
-            Kindness Credits
-          </h1>
-          <p className="m-0 text-sm leading-snug" style={{ color: "var(--dim)" }}>
-            <strong style={{ color: "var(--text)" }}>Credits only go up. Nobody gets punished.</strong>{" "}
-            Thank someone kind — their Social Credit Score™ goes up.
-          </p>
-        </header>
+        {/* Header — compact, as in v1's final layout. Give tab
+            only (Ben, Dec 22, 2026): on Feed / Pot / Standings it
+            doesn't render at all — a true conditional render, not
+            display:none — so those tabs start their content at the
+            top of the page and fit more without scrolling. The
+            header is branding and tagline only; nothing functional
+            lives in it (sign-in, scores, and forms are all inside
+            the tab panels). */}
+        {activeTab === "give" ? (
+          <header className="mb-3">
+            <p
+              className="text-xs font-bold uppercase m-0 mb-1"
+              style={{ color: "var(--accent)", letterSpacing: "0.06em" }}
+            >
+              Network School · Astana
+            </p>
+            <h1 className="text-2xl font-extrabold m-0 mb-1" style={{ letterSpacing: "-0.02em" }}>
+              Kindness Credits
+            </h1>
+            <p className="m-0 text-sm leading-snug" style={{ color: "var(--dim)" }}>
+              <strong style={{ color: "var(--text)" }}>Credits only go up. Nobody gets punished.</strong>{" "}
+              Thank someone kind — their Social Credit Score™ goes up.
+            </p>
+          </header>
+        ) : null}
 
         {/* ===== Give tab: identity, give form, your score, kindness paid ===== */}
         <div style={{ display: activeTab === "give" ? undefined : "none" }}>
@@ -2760,25 +2887,7 @@ export function App() {
                   transaction confirms.
                 </p>
                 <div className="flex items-center gap-2.5 mb-3">
-                  <button
-                    type="button"
-                    onClick={() => {
-                      if (!walletAccount) void connectWallet();
-                      else void refreshBalances();
-                    }}
-                    className="rounded-xl px-3.5 py-2 font-extrabold text-sm"
-                    style={{
-                      background: walletAccount ? "var(--surface-alt)" : "var(--accent)",
-                      color: walletAccount ? "var(--text)" : "var(--on-accent)",
-                    }}
-                  >
-                    {walletAccount ? "Wallet connected" : "Connect wallet"}
-                  </button>
-                  {walletAccount ? (
-                    <span className="text-sm font-bold" style={{ color: "var(--dim)" }}>
-                      {shortAddr(walletAccount)}
-                    </span>
-                  ) : null}
+                  {walletConnectControl(() => void connectWallet())}
                 </div>
                 {walletAccount ? (
                   <p className="m-0 -mt-1.5 mb-3 text-sm" style={{ color: "var(--dim)" }}>
@@ -3450,25 +3559,7 @@ export function App() {
                     }}
                   />
                   <div className="flex items-center gap-2.5 mt-3">
-                    <button
-                      type="button"
-                      onClick={() => {
-                        if (!walletAccount) void connectPotWallet(sayPot);
-                        else void refreshBalances();
-                      }}
-                      className="rounded-xl px-3.5 py-2 font-extrabold text-sm"
-                      style={{
-                        background: walletAccount ? "var(--surface-alt)" : "var(--accent)",
-                        color: walletAccount ? "var(--text)" : "var(--on-accent)",
-                      }}
-                    >
-                      {walletAccount ? "Wallet connected" : "Connect wallet"}
-                    </button>
-                    {walletAccount ? (
-                      <span className="text-sm font-bold" style={{ color: "var(--dim)" }}>
-                        {shortAddr(walletAccount)}
-                      </span>
-                    ) : null}
+                    {walletConnectControl(() => void connectPotWallet(sayPot))}
                   </div>
                   {walletAccount ? (
                     <p className="m-0 mt-1.5 text-sm" style={{ color: "var(--dim)" }}>
@@ -3719,25 +3810,7 @@ export function App() {
                 as soon as the contract is live.
               </p>
               <div className="flex items-center gap-2.5 mt-3">
-                <button
-                  type="button"
-                  onClick={() => {
-                    if (!walletAccount) void connectPotWallet(sayDeploy);
-                    else void refreshBalances();
-                  }}
-                  className="rounded-xl px-3.5 py-2 font-extrabold text-sm"
-                  style={{
-                    background: walletAccount ? "var(--surface-alt)" : "var(--accent)",
-                    color: walletAccount ? "var(--text)" : "var(--on-accent)",
-                  }}
-                >
-                  {walletAccount ? "Wallet connected" : "Connect wallet"}
-                </button>
-                {walletAccount ? (
-                  <span className="text-sm font-bold" style={{ color: "var(--dim)" }}>
-                    {shortAddr(walletAccount)}
-                  </span>
-                ) : null}
+                {walletConnectControl(() => void connectPotWallet(sayDeploy))}
               </div>
               {walletAccount &&
               walletAccount.toLowerCase() !== KINDNESS_POT_OWNER_ADDRESS.toLowerCase() ? (
@@ -4032,32 +4105,25 @@ export function App() {
                           {personName(person.displayName, person.username, person.fid)}
                         </b>
                         <span
-                          className="flex items-baseline gap-1 leading-snug"
-                          style={{ minWidth: 0 }}
+                          className="text-xs font-bold block leading-snug"
+                          style={{
+                            color: "var(--dim)",
+                            whiteSpace: "nowrap",
+                            overflow: "hidden",
+                            textOverflow: "ellipsis",
+                            minWidth: 0,
+                          }}
                         >
-                          <span
-                            className="text-xs font-bold"
-                            style={{
-                              color: "var(--dim)",
-                              whiteSpace: "nowrap",
-                              overflow: "hidden",
-                              textOverflow: "ellipsis",
-                              minWidth: 0,
-                            }}
-                          >
-                            {tierLabelAt(person.score)}
-                          </span>
-                          <span
-                            className="text-xs font-bold"
-                            style={{
-                              color: "var(--dim)",
-                              whiteSpace: "nowrap",
-                              flexShrink: 0,
-                              minWidth: "max-content",
-                            }}
-                          >
-                            · {person.received} received · {person.given} given
-                          </span>
+                          {tierLabelAt(person.score)}
+                        </span>
+                        <span
+                          className="text-xs font-bold block leading-snug"
+                          style={{
+                            color: "var(--dim)",
+                            whiteSpace: "nowrap",
+                          }}
+                        >
+                          {person.received} received · {person.given} given
                         </span>
                       </span>
                     </ProfileLink>
@@ -4322,8 +4388,8 @@ export function App() {
           {(
             [
               { id: "give", label: "Give", Icon: Heart },
-              { id: "feed", label: "Feed", Icon: Rss },
               { id: "pot", label: "Pot", Icon: Gift },
+              { id: "feed", label: "Feed", Icon: Rss },
               { id: "standings", label: "Standings", Icon: Trophy },
             ] as const
           ).map(({ id, label, Icon }) => {
