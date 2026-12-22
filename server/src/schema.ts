@@ -14,7 +14,7 @@
 // picked from user search, resolved server-side from the recipient fid
 // the client picked.
 //
-// Weekly Kindness Pot escrow rows (from week 2, Dec 28, 2026):
+// Weekly Kindness Pot escrow rows (from week 1, Dec 21, 2026):
 // a contribution to the on-chain KindnessPot contract is recorded as a
 // credit row with kind = "pot" — the contributor fills BOTH the giver
 // and recipient snapshot columns (a contribution is to the pot, not to

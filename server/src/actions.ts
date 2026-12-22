@@ -56,9 +56,9 @@
 //   stays with the wallet provider, exactly as in v1; the guards
 //   above are what the server itself enforces.
 //
-// Weekly Kindness Pot escrow (week 2 onward — see the escrow
+// Weekly Kindness Pot escrow (from week 1 — see the escrow
 // constants below):
-// - From Monday Dec 28, 2026 the pot lives in the KindnessPot escrow
+// - From Monday Dec 21, 2026 the pot lives in the KindnessPot escrow
 //   contract on Base (contracts/KindnessPot.sol). Anyone can
 //   contribute USDC to the current week's bucket on-chain; the app
 //   only RECORDS contributions after the contributor's wallet has
@@ -287,21 +287,24 @@ export const WEEKLY_KINDNESS_POT_START_MS = wallMidnightToUtcMs(
 );
 export const WEEKLY_KINDNESS_POT_START_LABEL = "Monday, Dec 21";
 export const WEEKLY_KINDNESS_POT_STARTS_LABEL = "Starts Monday, Dec 21";
-// Weekly Kindness Pot escrow start — from Monday, Dec 28, 2026
-// (00:00 Asia/Almaty = 2026-12-27T19:00:00.000Z) the pot is the
+// Weekly Kindness Pot escrow start — from Monday, Dec 21, 2026
+// (00:00 Asia/Almaty = 2026-12-20T19:00:00.000Z) the pot is the
 // on-chain KindnessPot escrow: anyone can contribute USDC to the
 // current week's bucket and the owner finalizes each week on-chain.
-// Week 1 (Dec 21–27) stays Ben-funded and paid manually, exactly as
-// announced. Computed with the same Intl wall-midnight helper as the
-// pot start, so the two gates can never disagree about the calendar.
-// The client applies this gate together with its contract-address
-// constant: while the address is empty, none of the escrow UI shows
-// and the pot behaves exactly as it did before the escrow existed.
+// The escrow was originally scheduled to start with week 2
+// (Dec 28), but Ben switched it on during week 1 (Dec 22, 2026),
+// so the escrow start is the same instant as the pot start.
+// Computed with the same Intl wall-midnight helper as the pot
+// start, so the two gates can never disagree about the calendar.
+// The client applies this gate together with the server-stored
+// contract address: while no address is stored, none of the
+// escrow UI shows and the pot behaves exactly as it did before
+// the escrow existed.
 export const WEEKLY_KINDNESS_POT_ESCROW_START_MS = wallMidnightToUtcMs(
   POT_TIME_ZONE,
   2026,
   12,
-  28,
+  21,
 );
 // The pot owner's Farcaster fid (@bhammond). The KindnessPot
 // contract's owner is his wallet (0x222f…3969, his verified Farcaster
@@ -691,12 +694,12 @@ const boardResponse = z.object({
   // pot week (Dec 21–27), and leaders is always empty — no leaders
   // and no prizes yet, and no credit received before the start
   // ever counts toward the pot.
-  // Escrow fields (week 2 onward): weekId is the current pot week's
+  // Escrow fields (from week 1): weekId is the current pot week's
   // Monday 00:00 Asia/Almaty as a unix timestamp in SECONDS — the
   // KindnessPot contract's weekId for this week. contributions are
   // the recorded on-chain contributions to THIS week's bucket (kind
   // "pot" rows), newest first; they never count as credits.
-  // escrowStartsAt is the week-2 gate instant (Monday, Dec 28, 2026,
+  // escrowStartsAt is the escrow gate instant (Monday, Dec 21, 2026,
   // 00:00 Asia/Almaty). lastWeek describes the previous calendar
   // week once it was an escrow week (its start on/after the escrow
   // start): its top 3 by the same ranking, and its finalization
@@ -1182,7 +1185,7 @@ async function applyWebhookEvent(
 export const Actions = {
   getBoard: defineAction({
     description:
-      "Returns the shared NS Kindness Credits board: the newest credits for the public feed, the Social Credit Standings computed from every credit ever given, the most-thanked members of the last 7 days, the community 'kindness paid' totals — the real ETH and USDC tipped through the app, summed per asset from the recorded tip rows (never converted between assets), plus each person's own tipped totals in the standings, and the Weekly Kindness Pot leaders — the top 3 by credits received in the current calendar week (Monday 00:00 through Sunday 23:59, Asia/Almaty; tips received count the same as regular credits), ties broken by earliest received in that week, with the week's start/end instants and date-range label, plus the pot total and 50/30/20 prizes derived from WEEKLY_KINDNESS_POT_USDC. The pot competition starts at WEEKLY_KINDNESS_POT_START_MS (Monday, Dec 21, 2026, 00:00 Asia/Almaty): before that instant hasStarted is false and leaders is empty (credits before the start never count, including the Dec 14–20 week), and from that instant onward the calendar-week logic applies as described. The pot payload also carries the escrow fields: weekId (the current week's Monday 00:00 Asia/Almaty in unix seconds — the KindnessPot contract's weekId), escrowStartsAt (the week-2 gate, Monday Dec 28, 2026 00:00 Asia/Almaty), contributions (this week's recorded on-chain pot contributions — kind 'pot' rows, which are excluded from the feed, standings, scores, and Kindness paid), and lastWeek (the previous calendar week once it was an escrow week: its top 3 by the same ranking plus its finalization record when the owner has finalized it on-chain, otherwise null), plus contractAddress (the KindnessPot escrow contract's address once the owner has deployed it and setPotContractAddress has verified and stored it, otherwise null). Starts empty — there is no sample data.",
+      "Returns the shared NS Kindness Credits board: the newest credits for the public feed, the Social Credit Standings computed from every credit ever given, the most-thanked members of the last 7 days, the community 'kindness paid' totals — the real ETH and USDC tipped through the app, summed per asset from the recorded tip rows (never converted between assets), plus each person's own tipped totals in the standings, and the Weekly Kindness Pot leaders — the top 3 by credits received in the current calendar week (Monday 00:00 through Sunday 23:59, Asia/Almaty; tips received count the same as regular credits), ties broken by earliest received in that week, with the week's start/end instants and date-range label, plus the pot total and 50/30/20 prizes derived from WEEKLY_KINDNESS_POT_USDC. The pot competition starts at WEEKLY_KINDNESS_POT_START_MS (Monday, Dec 21, 2026, 00:00 Asia/Almaty): before that instant hasStarted is false and leaders is empty (credits before the start never count, including the Dec 14–20 week), and from that instant onward the calendar-week logic applies as described. The pot payload also carries the escrow fields: weekId (the current week's Monday 00:00 Asia/Almaty in unix seconds — the KindnessPot contract's weekId), escrowStartsAt (the escrow gate, Monday Dec 21, 2026 00:00 Asia/Almaty), contributions (this week's recorded on-chain pot contributions — kind 'pot' rows, which are excluded from the feed, standings, scores, and Kindness paid), and lastWeek (the previous calendar week once it was an escrow week: its top 3 by the same ranking plus its finalization record when the owner has finalized it on-chain, otherwise null), plus contractAddress (the KindnessPot escrow contract's address once the owner has deployed it and setPotContractAddress has verified and stored it, otherwise null). Starts empty — there is no sample data.",
     request: z.object({}),
     response: boardResponse,
     async handler(ctx): Promise<z.infer<typeof boardResponse>> {
@@ -1209,8 +1212,8 @@ export const Actions = {
       // the week that has just ended is the one containing the
       // instant just before this week's Monday. It only becomes a
       // finalizable escrow week when its own start is on/after the
-      // escrow start (week 1, Dec 21–27, was manual — it is never
-      // surfaced as lastWeek).
+      // escrow start (week 1, Dec 21–27, is an escrow week, so
+      // from week 2 on it surfaces here as lastWeek).
       const prevPotWeek = calendarWeekRange(potWeek.startMs - 1);
       const prevPotEffectiveStartMs = Math.max(
         prevPotWeek.startMs,
@@ -1751,7 +1754,7 @@ export const Actions = {
 
   recordPotContribution: defineAction({
     description:
-      "Records one confirmed on-chain contribution to the Weekly Kindness Pot escrow (KindnessPot contract on Base) as a kind 'pot' row, after the contributor's wallet has seen a successful transaction receipt. The contributor's identity comes only from their server-verified Quick Auth token. The weekId must be the current calendar week's Monday 00:00 Asia/Almaty in unix seconds and the escrow must have started (Monday, Dec 28, 2026); a contribution to an already-finalized week is rejected. The tx hash is unique — one row per transaction, so a retry returns the existing row instead of double-counting. Pot rows never count as kindness credits and never affect scores, standings, or Kindness paid.",
+      "Records one confirmed on-chain contribution to the Weekly Kindness Pot escrow (KindnessPot contract on Base) as a kind 'pot' row, after the contributor's wallet has seen a successful transaction receipt. The contributor's identity comes only from their server-verified Quick Auth token. The weekId must be the current calendar week's Monday 00:00 Asia/Almaty in unix seconds and the escrow must have started (Monday, Dec 21, 2026); a contribution to an already-finalized week is rejected. The tx hash is unique — one row per transaction, so a retry returns the existing row instead of double-counting. Pot rows never count as kindness credits and never affect scores, standings, or Kindness paid.",
     request: z.object({
       auth: authShape,
       txHash: z.string().regex(/^0x[0-9a-fA-F]{64}$/, "That transaction hash doesn't look right."),
@@ -1776,7 +1779,7 @@ export const Actions = {
       const now = Date.now();
       if (now < WEEKLY_KINDNESS_POT_ESCROW_START_MS) {
         throw new Error(
-          "The on-chain pot opens Monday, Dec 28 — contributions aren't being recorded yet.",
+          "The on-chain pot opens Monday, Dec 21 — contributions aren't being recorded yet.",
         );
       }
       // Contributions land in the CURRENT week's bucket only: the
@@ -1831,7 +1834,7 @@ export const Actions = {
 
   markPotFinalized: defineAction({
     description:
-      "Marks one Weekly Kindness Pot week as finalized on-chain, after the owner's KindnessPot finalize transaction has confirmed on Base. Only the pot owner (fid 3354673, @bhammond — verified from the Quick Auth token, never from a client-supplied fid) can call it. The week must be an escrow week (its Monday on/after Dec 28, 2026, 00:00 Asia/Almaty) that has fully ended and has not already been finalized; the winners and the exact USDC amount each received are stored verbatim so the pot card can show 'Paid out on-chain' with the transaction. A retry with the same week and transaction hash returns the existing record.",
+      "Marks one Weekly Kindness Pot week as finalized on-chain, after the owner's KindnessPot finalize transaction has confirmed on Base. Only the pot owner (fid 3354673, @bhammond — verified from the Quick Auth token, never from a client-supplied fid) can call it. The week must be an escrow week (its Monday on/after Dec 21, 2026, 00:00 Asia/Almaty) that has fully ended and has not already been finalized; the winners and the exact USDC amount each received are stored verbatim so the pot card can show 'Paid out on-chain' with the transaction. A retry with the same week and transaction hash returns the existing record.",
     request: z.object({
       auth: authShape,
       weekId: z.number().int().positive(),
@@ -1915,7 +1918,7 @@ export const Actions = {
 
   setPotContractAddress: defineAction({
     description:
-      "Stores the KindnessPot escrow contract's address after the pot owner deploys it from his wallet inside the mini app — the one-time setup that lets the client's escrow mode switch on (together with the Dec 28, 2026 gate). Only the pot owner (fid 3354673, @bhammond — verified from the Quick Auth token, never from a client-supplied fid) can call it. The address is never taken on the client's word: the server fetches the deployment transaction's receipt from the public Base RPC and stores the address only when the receipt exists, succeeded, and names exactly this address as its contractAddress. Once an address is stored it cannot be replaced from the app — the same address again succeeds idempotently, a different one is rejected.",
+      "Stores the KindnessPot escrow contract's address after the pot owner deploys it from his wallet inside the mini app — the one-time setup that lets the client's escrow mode switch on (together with the escrow-start gate). Only the pot owner (fid 3354673, @bhammond — verified from the Quick Auth token, never from a client-supplied fid) can call it. The address is never taken on the client's word: the server fetches the deployment transaction's receipt from the public Base RPC and stores the address only when the receipt exists, succeeded, and names exactly this address as its contractAddress. Once an address is stored it cannot be replaced from the app — the same address again succeeds idempotently, a different one is rejected.",
     request: z.object({
       auth: authShape,
       address: z
