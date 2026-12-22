@@ -73,6 +73,18 @@
 //   wallet), the week must have ended and not already be finalized,
 //   and the winners + amounts are stored verbatim from the client's
 //   confirmed split so the card can show "Paid out on-chain".
+// - `setPotContractAddress` is the one-time setup that turns the
+//   escrow on: Ben deploys KindnessPot from his wallet inside the
+//   mini app (his pot wallet lives only in his Farcaster wallet, so
+//   there is no external deploy step), then the client reports the
+//   deployment transaction here. Only the pot owner (fid 3354673,
+//   from the verified token) can call it; the server verifies on
+//   Base — via the public RPC's eth_getTransactionReceipt — that
+//   the transaction really deployed a contract at the submitted
+//   address before storing it in pot_settings, and getBoard then
+//   returns it as kindnessPot.contractAddress. Once set it cannot
+//   be changed from the app: the same address again is an
+//   idempotent success, a different one is rejected.
 // - Week 1 (Dec 21–27, 2026) is untouched by all of this: Ben-funded,
 //   paid manually, exactly as announced.
 //
@@ -295,6 +307,51 @@ export const WEEKLY_KINDNESS_POT_ESCROW_START_MS = wallMidnightToUtcMs(
 // contract's owner is his wallet (0x222f…3969, his verified Farcaster
 // wallet); markPotFinalized accepts calls only from this fid.
 const POT_OWNER_FID = 3354673;
+// The pot_settings keys for the one-time escrow setup (see
+// setPotContractAddress): the KindnessPot contract's address and
+// the transaction that deployed it, written once and never changed
+// from the app afterwards.
+const POT_CONTRACT_ADDRESS_KEY = "pot_contract_address";
+const POT_CONTRACT_TX_HASH_KEY = "pot_contract_tx_hash";
+// Public Base RPC — used server-side for exactly one thing:
+// verifying a KindnessPot deployment receipt before its address is
+// stored (setPotContractAddress). Everything else on-chain stays
+// with the client's wallet provider, as before.
+const BASE_RPC_URL = "https://mainnet.base.org";
+
+async function baseRpc(method: string, params: unknown[]): Promise<unknown> {
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), 5000);
+  try {
+    const res = await fetch(BASE_RPC_URL, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }),
+      signal: ctrl.signal,
+    });
+    if (!res.ok) throw new Error(`Base RPC answered ${res.status}`);
+    const data = (await res.json()) as {
+      result?: unknown;
+      error?: { message?: string };
+    };
+    if (data.error) throw new Error(data.error.message ?? "Base RPC error");
+    return data.result ?? null;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+// The stored KindnessPot contract address, or null before the
+// one-time deployment setup has happened.
+async function readPotContractAddress(
+  db: ReturnType<Ctx["db"]>,
+): Promise<string | null> {
+  const [row] = await db
+    .select()
+    .from(schema.potSettings)
+    .where(eq(schema.potSettings.key, POT_CONTRACT_ADDRESS_KEY));
+  return row?.value ?? null;
+}
 const DUPLICATE_WINDOW_MS = 15 * 60 * 1000;
 const RATE_LIMIT_PER_HOUR = 20;
 const PAIR_LIMIT_PER_DAY = 5;
@@ -644,8 +701,13 @@ const boardResponse = z.object({
   // week once it was an escrow week (its start on/after the escrow
   // start): its top 3 by the same ranking, and its finalization
   // record when the owner has finalized it on-chain — null before
-  // the first escrow week has ended.
+  // the first escrow week has ended. contractAddress is the
+  // KindnessPot escrow contract's address once the owner has
+  // deployed it and setPotContractAddress has verified and stored
+  // it — null until then (the client's build-time constant remains
+  // an override when set).
   kindnessPot: z.object({
+    contractAddress: z.string().nullable(),
     totalUsdc: z.number(),
     prizesUsdc: z.array(z.number()),
     weekStart: z.string(),
@@ -1120,12 +1182,13 @@ async function applyWebhookEvent(
 export const Actions = {
   getBoard: defineAction({
     description:
-      "Returns the shared NS Kindness Credits board: the newest credits for the public feed, the Social Credit Standings computed from every credit ever given, the most-thanked members of the last 7 days, the community 'kindness paid' totals — the real ETH and USDC tipped through the app, summed per asset from the recorded tip rows (never converted between assets), plus each person's own tipped totals in the standings, and the Weekly Kindness Pot leaders — the top 3 by credits received in the current calendar week (Monday 00:00 through Sunday 23:59, Asia/Almaty; tips received count the same as regular credits), ties broken by earliest received in that week, with the week's start/end instants and date-range label, plus the pot total and 50/30/20 prizes derived from WEEKLY_KINDNESS_POT_USDC. The pot competition starts at WEEKLY_KINDNESS_POT_START_MS (Monday, Dec 21, 2026, 00:00 Asia/Almaty): before that instant hasStarted is false and leaders is empty (credits before the start never count, including the Dec 14–20 week), and from that instant onward the calendar-week logic applies as described. The pot payload also carries the escrow fields: weekId (the current week's Monday 00:00 Asia/Almaty in unix seconds — the KindnessPot contract's weekId), escrowStartsAt (the week-2 gate, Monday Dec 28, 2026 00:00 Asia/Almaty), contributions (this week's recorded on-chain pot contributions — kind 'pot' rows, which are excluded from the feed, standings, scores, and Kindness paid), and lastWeek (the previous calendar week once it was an escrow week: its top 3 by the same ranking plus its finalization record when the owner has finalized it on-chain, otherwise null). Starts empty — there is no sample data.",
+      "Returns the shared NS Kindness Credits board: the newest credits for the public feed, the Social Credit Standings computed from every credit ever given, the most-thanked members of the last 7 days, the community 'kindness paid' totals — the real ETH and USDC tipped through the app, summed per asset from the recorded tip rows (never converted between assets), plus each person's own tipped totals in the standings, and the Weekly Kindness Pot leaders — the top 3 by credits received in the current calendar week (Monday 00:00 through Sunday 23:59, Asia/Almaty; tips received count the same as regular credits), ties broken by earliest received in that week, with the week's start/end instants and date-range label, plus the pot total and 50/30/20 prizes derived from WEEKLY_KINDNESS_POT_USDC. The pot competition starts at WEEKLY_KINDNESS_POT_START_MS (Monday, Dec 21, 2026, 00:00 Asia/Almaty): before that instant hasStarted is false and leaders is empty (credits before the start never count, including the Dec 14–20 week), and from that instant onward the calendar-week logic applies as described. The pot payload also carries the escrow fields: weekId (the current week's Monday 00:00 Asia/Almaty in unix seconds — the KindnessPot contract's weekId), escrowStartsAt (the week-2 gate, Monday Dec 28, 2026 00:00 Asia/Almaty), contributions (this week's recorded on-chain pot contributions — kind 'pot' rows, which are excluded from the feed, standings, scores, and Kindness paid), and lastWeek (the previous calendar week once it was an escrow week: its top 3 by the same ranking plus its finalization record when the owner has finalized it on-chain, otherwise null), plus contractAddress (the KindnessPot escrow contract's address once the owner has deployed it and setPotContractAddress has verified and stored it, otherwise null). Starts empty — there is no sample data.",
     request: z.object({}),
     response: boardResponse,
     async handler(ctx): Promise<z.infer<typeof boardResponse>> {
       const db = ctx.db<typeof schema>();
       const rows = await db.select().from(schema.credits).orderBy(desc(schema.credits.createdAt));
+      const potContractAddress = await readPotContractAddress(db);
       const now = Date.now();
       const weekStart = now - WEEK_MS;
       // The pot's calendar week (Mon 00:00 – Sun 23:59, Asia/Almaty),
@@ -1402,6 +1465,7 @@ export const Actions = {
           usdcTotal: formatTipUnits(communityUsdc),
         },
         kindnessPot: {
+          contractAddress: potContractAddress,
           totalUsdc: WEEKLY_KINDNESS_POT_USDC,
           prizesUsdc: potPrizesUsdc,
           weekStart: new Date(potWeek.startMs).toISOString(),
@@ -1846,6 +1910,87 @@ export const Actions = {
       });
       ctx.invalidateQueries();
       return { ok: true as const, duplicate: false };
+    },
+  }),
+
+  setPotContractAddress: defineAction({
+    description:
+      "Stores the KindnessPot escrow contract's address after the pot owner deploys it from his wallet inside the mini app — the one-time setup that lets the client's escrow mode switch on (together with the Dec 28, 2026 gate). Only the pot owner (fid 3354673, @bhammond — verified from the Quick Auth token, never from a client-supplied fid) can call it. The address is never taken on the client's word: the server fetches the deployment transaction's receipt from the public Base RPC and stores the address only when the receipt exists, succeeded, and names exactly this address as its contractAddress. Once an address is stored it cannot be replaced from the app — the same address again succeeds idempotently, a different one is rejected.",
+    request: z.object({
+      auth: authShape,
+      address: z
+        .string()
+        .regex(/^0x[0-9a-fA-F]{40}$/, "That contract address doesn't look right."),
+      txHash: z
+        .string()
+        .regex(/^0x[0-9a-fA-F]{64}$/, "That transaction hash doesn't look right."),
+    }),
+    response: z.object({
+      ok: z.literal(true),
+      duplicate: z.boolean(),
+      contractAddress: z.string(),
+    }),
+    async handler(
+      ctx,
+      args,
+    ): Promise<{ ok: true; duplicate: boolean; contractAddress: string }> {
+      const caller = await resolveCaller(args.auth);
+      if (caller.fid !== POT_OWNER_FID) {
+        throw new Error("Only the pot owner can set the pot contract address.");
+      }
+      const db = ctx.db<typeof schema>();
+
+      const existing = await readPotContractAddress(db);
+      if (existing) {
+        if (existing.toLowerCase() === args.address.toLowerCase()) {
+          return { ok: true as const, duplicate: true, contractAddress: existing };
+        }
+        throw new Error(
+          "A pot contract is already set — it can't be replaced from the app.",
+        );
+      }
+
+      // Verify the deployment on Base before storing anything: the
+      // receipt for the submitted transaction must exist, must have
+      // succeeded, and must name the submitted address as the
+      // contract it created. Anything else — a plain transfer, a
+      // failed deployment, a hash that isn't mined yet — stores
+      // nothing.
+      let receipt: unknown = null;
+      try {
+        receipt = await baseRpc("eth_getTransactionReceipt", [args.txHash]);
+      } catch {
+        receipt = null;
+      }
+      const receiptObj = (receipt ?? null) as {
+        status?: unknown;
+        contractAddress?: unknown;
+      } | null;
+      const deployedAddress =
+        receiptObj && typeof receiptObj.contractAddress === "string"
+          ? receiptObj.contractAddress
+          : null;
+      if (
+        !receiptObj ||
+        receiptObj.status !== "0x1" ||
+        deployedAddress === null ||
+        deployedAddress.toLowerCase() !== args.address.toLowerCase()
+      ) {
+        throw new Error(
+          "That deployment couldn't be verified on Base — the transaction receipt doesn't name this contract address. Nothing was saved.",
+        );
+      }
+
+      await db.insert(schema.potSettings).values({
+        key: POT_CONTRACT_ADDRESS_KEY,
+        value: args.address,
+      });
+      await db.insert(schema.potSettings).values({
+        key: POT_CONTRACT_TX_HASH_KEY,
+        value: args.txHash.toLowerCase(),
+      });
+      ctx.invalidateQueries();
+      return { ok: true as const, duplicate: false, contractAddress: args.address };
     },
   }),
 } satisfies ActionsModule;

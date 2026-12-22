@@ -32,6 +32,15 @@
 // as JSON ([{ fid, username, address, amountUsdc }]). A row exists
 // only after the owner's finalize transaction confirmed on Base.
 //
+// A fourth table, `pot_settings`, is a tiny key/value store for the
+// pot's one-time setup facts. Its first (and so far only) entries are
+// the KindnessPot escrow contract's address and deployment
+// transaction hash, written once by setPotContractAddress after Ben
+// deploys the contract from inside the app and the server verifies
+// the deployment receipt on Base. getBoard reads the address back
+// out and returns it as kindnessPot.contractAddress, so the client
+// learns where the pot contract lives without a rebuild.
+//
 // A second table, `notification_tokens`, holds one Farcaster mini app
 // notification token per fid — the token + notification URL a Farcaster
 // client issued when that member added the app / enabled notifications,
@@ -99,6 +108,11 @@ export const potFinalizations = sqliteTable(
   },
   (table) => [uniqueIndex("pot_finalizations_tx_hash_unique").on(table.txHash)],
 );
+
+export const potSettings = sqliteTable("pot_settings", {
+  key: text("key").primaryKey(),
+  value: text("value").notNull(),
+});
 
 export const notificationTokens = sqliteTable("notification_tokens", {
   fid: integer("fid").primaryKey(),
