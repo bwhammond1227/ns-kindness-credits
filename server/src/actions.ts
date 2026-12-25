@@ -132,6 +132,32 @@
 //   event can at worst register the genuine endpoint (with a token
 //   that endpoint itself rejects) or delete a token. Credits and
 //   identity never depend on the webhook at all.
+//
+// Write safety (Dec 25, 2026):
+// - Production (the deploy package's api/actions.js) stores the
+//   board as ONE JSON doc in a store that can serve stale copies,
+//   and a load-modify-save from a stale snapshot silently erased
+//   a confirmed credit that day (@bhammond → @nikkiwordsmith: the
+//   server returned a creditId, the banner showed, and the row
+//   was never on the board). Every production board write now
+//   goes through a mutateDoc helper — fresh load, presence check
+//   (idempotency key for credits, tx hash for tips /
+//   contributions, the stored value for the pot contract address),
+//   apply, save, then verify the change is present in a fresh
+//   read, re-applying onto the newest doc with bounded retries
+//   when a concurrent writer clobbered it, and throwing an honest
+//   error when the change still can't be confirmed.
+// - This artifact's store is per-row SQLite — a single-row insert
+//   is already atomic, with no whole-doc snapshot to clobber —
+//   and insertCreditConfirmed below mirrors the same contract:
+//   a write's success returns only after the new row is confirmed
+//   present in a fresh read, and the unique indexes on
+//   idempotency_key / tx_hash turn a racing duplicate insert into
+//   the duplicate response instead of a second row.
+// - Both getBoards dedupe rows that share an idempotency key or a
+//   tip tx hash (earliest kept) as a read-side safety net, so a
+//   rare double-apply during a repair can never double-count in
+//   the feed, standings, or pot.
 
 import { defineAction, z, type ActionsModule, type Ctx } from "@hatch/space-sdk";
 import { desc, eq } from "drizzle-orm";
@@ -1363,6 +1389,99 @@ async function searchFarcasterUsers(query: string): Promise<FarcasterProfile[]> 
   }
 }
 
+// ---------- write safety ----------
+//
+// Mirror of the production mutateDoc fix (see the header's
+// write-safety note). This store is per-row SQLite, so a single
+// insert is already atomic — there is no whole-doc snapshot to
+// clobber. The mirror keeps the same contract the production fix
+// guarantees: a write's success returns only after the new row is
+// confirmed present in a fresh read (by idempotency key for
+// credits, by tx hash for tips / contributions), with bounded
+// retries, and an honest throw when the row can't be confirmed.
+// The unique indexes on idempotency_key and tx_hash are the
+// cross-instance guard: a racing insert of the same logical write
+// surfaces as a unique-constraint error, which the retry loop
+// reads back as "already present" — the duplicate response.
+const MUTATE_MAX_ATTEMPTS = 5;
+const MUTATE_VERIFY_DELAYS_MS = [150, 300, 600, 1200, 2000];
+const MUTATE_UNCONFIRMED_MESSAGE =
+  "That save couldn't be confirmed on the shared board — it may still land, so check the board before trying again.";
+
+function mutateSleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function mutateVerifyDelayMs(attempt: number): number {
+  return MUTATE_VERIFY_DELAYS_MS[Math.min(attempt, MUTATE_VERIFY_DELAYS_MS.length - 1)] ?? 2000;
+}
+
+function isUniqueViolation(err: unknown): boolean {
+  return /unique/i.test(err instanceof Error ? err.message : String(err));
+}
+
+// findPresent(rows) → the stored row proving the change is there,
+// or null. insert() performs the insert and returns the new row
+// (its closure throws the action's usual "could not save" error
+// when the store returns none). Each attempt re-checks
+// findPresent against a fresh read before inserting again, and
+// the insert is verified in another fresh read before success
+// returns. `applied` is false when the row was already stored by
+// someone else (a retry, or a racing writer) — the caller maps
+// that to its duplicate response.
+async function insertCreditConfirmed(
+  db: PotDb,
+  findPresent: (rows: CreditRow[]) => CreditRow | null,
+  insert: () => Promise<CreditRow>,
+): Promise<{ row: CreditRow; applied: boolean }> {
+  let ourInsertLanded = false;
+  for (let attempt = 0; attempt < MUTATE_MAX_ATTEMPTS; attempt += 1) {
+    const rows = await db.select().from(schema.credits);
+    const present = findPresent(rows);
+    if (present) return { row: present, applied: ourInsertLanded };
+    try {
+      await insert();
+      ourInsertLanded = true;
+    } catch (err) {
+      // A unique-constraint failure means a racing writer stored
+      // the same logical write first — the verification read
+      // below finds it and this call reports it as a duplicate.
+      // Anything else is a real failure and propagates.
+      if (!isUniqueViolation(err)) throw err;
+    }
+    await mutateSleep(mutateVerifyDelayMs(attempt));
+    const fresh = await db.select().from(schema.credits);
+    const confirmed = findPresent(fresh);
+    if (confirmed) return { row: confirmed, applied: ourInsertLanded };
+  }
+  throw new Error(MUTATE_UNCONFIRMED_MESSAGE);
+}
+
+// Read-side safety net for the board (same rule as production's
+// buildBoard): rows that share an idempotency key, or share a
+// tip / contribution tx hash, are one logical write stored
+// twice; the board counts the earliest only, so a double-apply
+// can never double-count in the feed, standings, or pot.
+function dedupeCreditRows(rows: CreditRow[]): CreditRow[] {
+  const seenKeys = new Set<string>();
+  const seenHashes = new Set<string>();
+  const dropped = new Set<CreditRow>();
+  const byEarliest = rows
+    .slice()
+    .sort((a, b) => a.createdAt.getTime() - b.createdAt.getTime() || a.id - b.id);
+  for (const row of byEarliest) {
+    const key = row.idempotencyKey ? String(row.idempotencyKey) : null;
+    const hash = row.txHash ? row.txHash.toLowerCase() : null;
+    if ((key && seenKeys.has(key)) || (hash && seenHashes.has(hash))) {
+      dropped.add(row);
+      continue;
+    }
+    if (key) seenKeys.add(key);
+    if (hash) seenHashes.add(hash);
+  }
+  return rows.filter((row) => !dropped.has(row));
+}
+
 // ---------- shared write guards ----------
 
 function isSameGiver(row: CreditRow, caller: CallerIdentity): boolean {
@@ -1427,16 +1546,14 @@ const backfillResponse = z.object({
 // Inserts any missing VERIFIED_TIP_BACKFILL rows. Idempotent: a tip
 // whose hash is already on the board (recorded by recordTip or by an
 // earlier backfill run) is skipped and reported as already present.
+// The pass repeats (bounded, like insertCreditConfirmed) until a
+// fresh read confirms BOTH hashes are on the board, and throws if
+// they can't be confirmed — success never reports rows the board
+// doesn't have.
 async function runVerifiedTipBackfill(
   ctx: Ctx,
 ): Promise<z.infer<typeof backfillResponse>> {
   const db = ctx.db<typeof schema>();
-  const existing = await db.select().from(schema.credits);
-  const presentHashes = new Set(
-    existing
-      .map((row) => row.txHash?.toLowerCase())
-      .filter((h): h is string => typeof h === "string"),
-  );
   const giverProfile = await resolveProfile(VERIFIED_TIP_BACKFILL[0].giverFid);
   const giver = {
     fid: VERIFIED_TIP_BACKFILL[0].giverFid,
@@ -1444,51 +1561,88 @@ async function runVerifiedTipBackfill(
     displayName: giverProfile?.displayName ?? null,
     pfpUrl: giverProfile?.pfpUrl ?? null,
   };
-  let inserted = 0;
+  // Recipient profiles are resolved once and reused across attempts.
+  const recipientProfiles = new Map<number, FarcasterProfile | null>();
+  // Entries already on the board when this call first looked, and
+  // the ids of the rows THIS call inserted, keyed by tx hash.
   let alreadyPresent = 0;
-  const creditIds: number[] = [];
-  for (const entry of VERIFIED_TIP_BACKFILL) {
-    if (presentHashes.has(entry.txHash.toLowerCase())) {
-      alreadyPresent += 1;
-      continue;
+  let baselineTaken = false;
+  const insertedIds = new Map<string, number>();
+  for (let attempt = 0; attempt < MUTATE_MAX_ATTEMPTS; attempt += 1) {
+    const existing = await db.select().from(schema.credits);
+    const presentHashes = new Set(
+      existing
+        .map((row) => row.txHash?.toLowerCase())
+        .filter((h): h is string => typeof h === "string"),
+    );
+    if (!baselineTaken) {
+      alreadyPresent = VERIFIED_TIP_BACKFILL.filter((entry) =>
+        presentHashes.has(entry.txHash.toLowerCase()),
+      ).length;
+      baselineTaken = true;
     }
-    const recipientProfile = await resolveProfile(entry.recipientFid);
-    const recipient = {
-      fid: entry.recipientFid,
-      username: recipientProfile?.username ?? entry.recipientUsernameFallback,
-      displayName: recipientProfile?.displayName ?? null,
-      pfpUrl: recipientProfile?.pfpUrl ?? null,
-    };
-    const [row] = await db
-      .insert(schema.credits)
-      .values({
-        kind: "tip",
-        giverFid: giver.fid,
-        giverUsername: giver.username,
-        giverDisplayName: giver.displayName,
-        giverPfpUrl: giver.pfpUrl,
-        giverVerified: true,
-        recipientFid: recipient.fid,
-        recipientUsername: recipient.username,
-        recipientDisplayName: recipient.displayName,
-        recipientPfpUrl: recipient.pfpUrl,
-        category: "tip",
-        note: "",
-        txHash: entry.txHash.toLowerCase(),
-        tipToken: entry.token,
-        tipAmount: entry.amount,
-        tipAddress: entry.toAddress,
-        createdAt: new Date(entry.createdAt),
-      })
-      .returning();
-    if (row) {
-      inserted += 1;
-      creditIds.push(row.id);
-      presentHashes.add(entry.txHash.toLowerCase());
+    for (const entry of VERIFIED_TIP_BACKFILL) {
+      const hash = entry.txHash.toLowerCase();
+      if (presentHashes.has(hash)) continue;
+      if (!recipientProfiles.has(entry.recipientFid)) {
+        recipientProfiles.set(entry.recipientFid, await resolveProfile(entry.recipientFid));
+      }
+      const recipientProfile = recipientProfiles.get(entry.recipientFid) ?? null;
+      const recipient = {
+        fid: entry.recipientFid,
+        username: recipientProfile?.username ?? entry.recipientUsernameFallback,
+        displayName: recipientProfile?.displayName ?? null,
+        pfpUrl: recipientProfile?.pfpUrl ?? null,
+      };
+      try {
+        const [row] = await db
+          .insert(schema.credits)
+          .values({
+            kind: "tip",
+            giverFid: giver.fid,
+            giverUsername: giver.username,
+            giverDisplayName: giver.displayName,
+            giverPfpUrl: giver.pfpUrl,
+            giverVerified: true,
+            recipientFid: recipient.fid,
+            recipientUsername: recipient.username,
+            recipientDisplayName: recipient.displayName,
+            recipientPfpUrl: recipient.pfpUrl,
+            category: "tip",
+            note: "",
+            txHash: hash,
+            tipToken: entry.token,
+            tipAmount: entry.amount,
+            tipAddress: entry.toAddress,
+            createdAt: new Date(entry.createdAt),
+          })
+          .returning();
+        if (row) insertedIds.set(hash, row.id);
+      } catch (err) {
+        // A racing writer stored this tip first; the verification
+        // read below counts it as present.
+        if (!isUniqueViolation(err)) throw err;
+      }
+    }
+    await mutateSleep(mutateVerifyDelayMs(attempt));
+    const fresh = await db.select().from(schema.credits);
+    const freshHashes = new Set(
+      fresh
+        .map((row) => row.txHash?.toLowerCase())
+        .filter((h): h is string => typeof h === "string"),
+    );
+    if (VERIFIED_TIP_BACKFILL.every((entry) => freshHashes.has(entry.txHash.toLowerCase()))) {
+      if (insertedIds.size > 0) ctx.invalidateQueries();
+      return {
+        inserted: insertedIds.size,
+        alreadyPresent,
+        creditIds: VERIFIED_TIP_BACKFILL.map((entry) =>
+          insertedIds.get(entry.txHash.toLowerCase()),
+        ).filter((id): id is number => typeof id === "number"),
+      };
     }
   }
-  if (inserted > 0) ctx.invalidateQueries();
-  return { inserted, alreadyPresent, creditIds };
+  throw new Error(MUTATE_UNCONFIRMED_MESSAGE);
 }
 
 // ---------- notifications ----------
@@ -1687,6 +1841,11 @@ export const Actions = {
           .orderBy(desc(schema.credits.createdAt));
         ctx.invalidateQueries();
       }
+      // Read-side safety net (see dedupeCreditRows): a logical
+      // write that somehow got stored twice counts once in
+      // everything computed below — feed, standings, scores, pot,
+      // Kindness paid — with the earliest row kept.
+      rows = dedupeCreditRows(rows);
       const now = Date.now();
       const weekStart = now - WEEK_MS;
       // The pot's calendar week (Mon 00:00 – Sun 23:59, Asia/Almaty),
@@ -2098,25 +2257,39 @@ export const Actions = {
         );
       }
 
-      const [row] = await db
-        .insert(schema.credits)
-        .values({
-          kind: "credit",
-          giverFid: caller.fid,
-          giverUsername: caller.username,
-          giverDisplayName: caller.displayName,
-          giverPfpUrl: caller.pfpUrl,
-          giverVerified: true,
-          recipientFid: recipient.fid,
-          recipientUsername: recipient.username,
-          recipientDisplayName: recipient.displayName,
-          recipientPfpUrl: recipient.pfpUrl,
-          category: args.category,
-          note: args.note,
-          idempotencyKey: args.idempotencyKey,
-        })
-        .returning();
-      if (!row) throw new Error("Could not save that credit.");
+      // Through insertCreditConfirmed (see the write-safety
+      // section): success returns only after the row is confirmed
+      // present in a fresh read by its idempotency key. A racing
+      // insert of the same key turns into the duplicate response
+      // instead of a second row.
+      const confirmed = await insertCreditConfirmed(
+        db,
+        (rows) => rows.find((r) => r.idempotencyKey === args.idempotencyKey) ?? null,
+        async () => {
+          const [insertedRow] = await db
+            .insert(schema.credits)
+            .values({
+              kind: "credit",
+              giverFid: caller.fid,
+              giverUsername: caller.username,
+              giverDisplayName: caller.displayName,
+              giverPfpUrl: caller.pfpUrl,
+              giverVerified: true,
+              recipientFid: recipient.fid,
+              recipientUsername: recipient.username,
+              recipientDisplayName: recipient.displayName,
+              recipientPfpUrl: recipient.pfpUrl,
+              category: args.category,
+              note: args.note,
+              idempotencyKey: args.idempotencyKey,
+            })
+            .returning();
+          if (!insertedRow) throw new Error("Could not save that credit.");
+          return insertedRow;
+        },
+      );
+      if (!confirmed.applied) return { creditId: confirmed.row.id, duplicate: true };
+      const row = confirmed.row;
       ctx.invalidateQueries();
       // Notify the recipient if they've added the app and enabled
       // notifications. This runs strictly after the write and swallows
@@ -2210,30 +2383,43 @@ export const Actions = {
         throw new Error("That's your own wallet address — tipping yourself doesn't count.");
       }
 
-      const [row] = await db
-        .insert(schema.credits)
-        .values({
-          kind: "tip",
-          giverFid: caller.fid,
-          giverUsername: caller.username,
-          giverDisplayName: caller.displayName,
-          giverPfpUrl: caller.pfpUrl,
-          giverVerified: true,
-          recipientFid: recipient.fid,
-          recipientUsername: recipient.username,
-          recipientDisplayName: recipient.displayName,
-          recipientPfpUrl: recipient.pfpUrl,
-          category: "tip",
-          note: "",
-          txHash: args.txHash.toLowerCase(),
-          tipToken: args.token,
-          tipAmount: args.amount,
-          tipAddress: args.toAddress,
-        })
-        .returning();
-      if (!row) throw new Error("Could not record that tip.");
+      // Through insertCreditConfirmed: the tip counts only once
+      // its row is confirmed present in a fresh read by tx hash.
+      const confirmed = await insertCreditConfirmed(
+        db,
+        (rows) =>
+          rows.find(
+            (r) => r.txHash !== null && r.txHash.toLowerCase() === args.txHash.toLowerCase(),
+          ) ?? null,
+        async () => {
+          const [insertedRow] = await db
+            .insert(schema.credits)
+            .values({
+              kind: "tip",
+              giverFid: caller.fid,
+              giverUsername: caller.username,
+              giverDisplayName: caller.displayName,
+              giverPfpUrl: caller.pfpUrl,
+              giverVerified: true,
+              recipientFid: recipient.fid,
+              recipientUsername: recipient.username,
+              recipientDisplayName: recipient.displayName,
+              recipientPfpUrl: recipient.pfpUrl,
+              category: "tip",
+              note: "",
+              txHash: args.txHash.toLowerCase(),
+              tipToken: args.token,
+              tipAmount: args.amount,
+              tipAddress: args.toAddress,
+            })
+            .returning();
+          if (!insertedRow) throw new Error("Could not record that tip.");
+          return insertedRow;
+        },
+      );
+      if (!confirmed.applied) return { creditId: confirmed.row.id, duplicate: true };
       ctx.invalidateQueries();
-      return { creditId: row.id, duplicate: false };
+      return { creditId: confirmed.row.id, duplicate: false };
     },
   }),
 
@@ -2296,34 +2482,48 @@ export const Actions = {
         throw new Error("This week's pot has already been finalized — contributions are closed.");
       }
 
-      const [row] = await db
-        .insert(schema.credits)
-        .values({
-          kind: "pot",
-          giverFid: caller.fid,
-          giverUsername: caller.username,
-          giverDisplayName: caller.displayName,
-          giverPfpUrl: caller.pfpUrl,
-          giverVerified: true,
-          // A contribution is to the pot, not to a person: the
-          // contributor fills the recipient snapshot too. getBoard
-          // excludes kind "pot" rows from every person aggregate,
-          // so this self-snapshot never scores.
-          recipientFid: caller.fid,
-          recipientUsername: caller.username,
-          recipientDisplayName: caller.displayName,
-          recipientPfpUrl: caller.pfpUrl,
-          category: "pot",
-          note: "",
-          txHash: args.txHash.toLowerCase(),
-          tipToken: "USDC",
-          tipAmount: args.amount,
-          potWeekId: args.weekId,
-        })
-        .returning();
-      if (!row) throw new Error("Could not record that contribution.");
+      // Through insertCreditConfirmed: the contribution counts
+      // only once its row is confirmed present in a fresh read by
+      // tx hash — the same presence key the chain sync dedupes on.
+      const confirmed = await insertCreditConfirmed(
+        db,
+        (rows) =>
+          rows.find(
+            (r) => r.txHash !== null && r.txHash.toLowerCase() === args.txHash.toLowerCase(),
+          ) ?? null,
+        async () => {
+          const [insertedRow] = await db
+            .insert(schema.credits)
+            .values({
+              kind: "pot",
+              giverFid: caller.fid,
+              giverUsername: caller.username,
+              giverDisplayName: caller.displayName,
+              giverPfpUrl: caller.pfpUrl,
+              giverVerified: true,
+              // A contribution is to the pot, not to a person: the
+              // contributor fills the recipient snapshot too. getBoard
+              // excludes kind "pot" rows from every person aggregate,
+              // so this self-snapshot never scores.
+              recipientFid: caller.fid,
+              recipientUsername: caller.username,
+              recipientDisplayName: caller.displayName,
+              recipientPfpUrl: caller.pfpUrl,
+              category: "pot",
+              note: "",
+              txHash: args.txHash.toLowerCase(),
+              tipToken: "USDC",
+              tipAmount: args.amount,
+              potWeekId: args.weekId,
+            })
+            .returning();
+          if (!insertedRow) throw new Error("Could not record that contribution.");
+          return insertedRow;
+        },
+      );
+      if (!confirmed.applied) return { creditId: confirmed.row.id, duplicate: true };
       ctx.invalidateQueries();
-      return { creditId: row.id, duplicate: false };
+      return { creditId: confirmed.row.id, duplicate: false };
     },
   }),
 
@@ -2375,39 +2575,64 @@ export const Actions = {
         throw new Error("That week hasn't ended yet — finalize it after Sunday night.");
       }
 
-      const [existingFin] = await db
-        .select()
-        .from(schema.potFinalizations)
-        .where(eq(schema.potFinalizations.weekId, args.weekId));
-      if (existingFin) {
-        if (existingFin.txHash.toLowerCase() === args.txHash.toLowerCase()) {
-          return { ok: true as const, duplicate: true };
+      // The finalization record is written with the same
+      // confirm-before-success discipline as the credit writes:
+      // the insert is verified in a fresh read (bounded retries)
+      // before success returns, and a racing record of the same
+      // week + transaction reads back as the duplicate response.
+      // Winners' usernames are resolved server-side from their
+      // fids for display — the client supplies only fid + address
+      // + amount, and a name it made up is never stored — resolved
+      // once, lazily, only when this call is about to insert.
+      let winners: { fid: number; username: string | null; address: string; amountUsdc: string }[] | null =
+        null;
+      let weInserted = false;
+      for (let attempt = 0; attempt < MUTATE_MAX_ATTEMPTS; attempt += 1) {
+        const [existingFin] = await db
+          .select()
+          .from(schema.potFinalizations)
+          .where(eq(schema.potFinalizations.weekId, args.weekId));
+        if (existingFin) {
+          if (existingFin.txHash.toLowerCase() === args.txHash.toLowerCase()) {
+            return { ok: true as const, duplicate: !weInserted };
+          }
+          throw new Error("That week has already been finalized on-chain.");
         }
-        throw new Error("That week has already been finalized on-chain.");
+        if (!weInserted) {
+          if (!winners) {
+            winners = [];
+            for (const winner of args.winners) {
+              const profile = await resolveProfile(winner.fid);
+              winners.push({
+                fid: winner.fid,
+                username: profile?.username ?? null,
+                address: winner.address,
+                amountUsdc: winner.amountUsdc,
+              });
+            }
+          }
+          try {
+            await db.insert(schema.potFinalizations).values({
+              weekId: args.weekId,
+              txHash: args.txHash.toLowerCase(),
+              winnersJson: JSON.stringify(winners),
+            });
+            weInserted = true;
+          } catch (err) {
+            if (!isUniqueViolation(err)) throw err;
+          }
+        }
+        await mutateSleep(mutateVerifyDelayMs(attempt));
+        const [verifyFin] = await db
+          .select()
+          .from(schema.potFinalizations)
+          .where(eq(schema.potFinalizations.weekId, args.weekId));
+        if (verifyFin && verifyFin.txHash.toLowerCase() === args.txHash.toLowerCase()) {
+          ctx.invalidateQueries();
+          return { ok: true as const, duplicate: !weInserted };
+        }
       }
-
-      // Winners' usernames are resolved server-side from their fids
-      // for display — the client supplies only fid + address +
-      // amount, and a name it made up is never stored.
-      const winners: { fid: number; username: string | null; address: string; amountUsdc: string }[] =
-        [];
-      for (const winner of args.winners) {
-        const profile = await resolveProfile(winner.fid);
-        winners.push({
-          fid: winner.fid,
-          username: profile?.username ?? null,
-          address: winner.address,
-          amountUsdc: winner.amountUsdc,
-        });
-      }
-
-      await db.insert(schema.potFinalizations).values({
-        weekId: args.weekId,
-        txHash: args.txHash.toLowerCase(),
-        winnersJson: JSON.stringify(winners),
-      });
-      ctx.invalidateQueries();
-      return { ok: true as const, duplicate: false };
+      throw new Error(MUTATE_UNCONFIRMED_MESSAGE);
     },
   }),
 
@@ -2479,16 +2704,47 @@ export const Actions = {
         );
       }
 
-      await db.insert(schema.potSettings).values({
-        key: POT_CONTRACT_ADDRESS_KEY,
-        value: args.address,
-      });
-      await db.insert(schema.potSettings).values({
-        key: POT_CONTRACT_TX_HASH_KEY,
-        value: args.txHash.toLowerCase(),
-      });
-      ctx.invalidateQueries();
-      return { ok: true as const, duplicate: false, contractAddress: args.address };
+      // Store with the same confirm-before-success discipline as
+      // the credit writes: the address counts as set only once a
+      // fresh read shows it stored (bounded retries, honest throw
+      // when it can't be confirmed). A racing store of the same
+      // address reads back as the duplicate response; a different
+      // address is rejected, exactly as the pre-check above does.
+      let weStored = false;
+      for (let attempt = 0; attempt < MUTATE_MAX_ATTEMPTS; attempt += 1) {
+        const current = await readPotContractAddress(db);
+        if (current) {
+          if (current.toLowerCase() === args.address.toLowerCase()) {
+            if (weStored) ctx.invalidateQueries();
+            return { ok: true as const, duplicate: !weStored, contractAddress: current };
+          }
+          throw new Error(
+            "A pot contract is already set — it can't be replaced from the app.",
+          );
+        }
+        if (!weStored) {
+          try {
+            await db.insert(schema.potSettings).values({
+              key: POT_CONTRACT_ADDRESS_KEY,
+              value: args.address,
+            });
+            await db.insert(schema.potSettings).values({
+              key: POT_CONTRACT_TX_HASH_KEY,
+              value: args.txHash.toLowerCase(),
+            });
+            weStored = true;
+          } catch (err) {
+            if (!isUniqueViolation(err)) throw err;
+          }
+        }
+        await mutateSleep(mutateVerifyDelayMs(attempt));
+        const verified = await readPotContractAddress(db);
+        if (verified && verified.toLowerCase() === args.address.toLowerCase()) {
+          ctx.invalidateQueries();
+          return { ok: true as const, duplicate: false, contractAddress: args.address };
+        }
+      }
+      throw new Error(MUTATE_UNCONFIRMED_MESSAGE);
     },
   }),
 } satisfies ActionsModule;
