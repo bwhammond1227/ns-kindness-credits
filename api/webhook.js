@@ -9,7 +9,7 @@
 //     signature: base64url }
 //
 // Events handled (the token store lives in the SAME shared doc as the
-// board — see loadDoc/saveDoc in api/actions.js, keyed by fid):
+// board — see mutateDoc in api/actions.js, keyed by fid):
 //   miniapp_added / frame_added       → store token + url from
 //                                       notificationDetails, when present
 //   notifications_enabled             → store / update token + url
@@ -35,7 +35,7 @@
 // identity are unaffected either way (writes require a server-verified
 // Quick Auth token in api/actions.js).
 
-import { loadDoc, saveDoc, applyNotificationEvent, isNotificationUrl } from "./actions.js";
+import { mutateDoc, applyNotificationEvent, notificationEventSettled, isNotificationUrl } from "./actions.js";
 
 function b64urlJson(part) {
   try {
@@ -87,9 +87,23 @@ export default async (req, res) => {
     if (!decoded) {
       return res.status(400).json({ error: "Malformed webhook event." });
     }
-    const doc = await loadDoc();
-    const changed = applyNotificationEvent(doc, decoded.fid, decoded.event, decoded.details);
-    if (changed) await saveDoc(doc);
+    // Write through mutateDoc, like every other change to the
+    // shared doc: the token store lives in the same doc as the
+    // credits, so a load-modify-save from a stale snapshot here
+    // could erase a fresh credit just as surely as a stale credit
+    // write could. No-op events settle immediately without a save.
+    // A write that can't be confirmed throws → 500 → the client
+    // retries the event, which is the honest outcome.
+    await mutateDoc(
+      (doc) =>
+        notificationEventSettled(doc, decoded.fid, decoded.event, decoded.details)
+          ? true
+          : null,
+      (doc) => {
+        applyNotificationEvent(doc, decoded.fid, decoded.event, decoded.details);
+        return true;
+      }
+    );
     return res.status(200).json({ ok: true });
   } catch (e) {
     const message = e && e.message ? e.message : "Something went wrong — try again.";

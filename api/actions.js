@@ -141,6 +141,27 @@ import fs from "node:fs";
 //   3. In-memory + /tmp file fallback for local dev only.
 // Connect one of 1/2 to the Vercel project before launch — without a
 // store the board is per-instance memory and not shared.
+//
+// Write safety (Dec 25, 2026): the doc store can serve a copy that
+// is seconds-to-a-minute stale, so a plain load-modify-save from a
+// stale snapshot silently erases a concurrent write that already
+// confirmed — that race ate a real credit (@bhammond →
+// @nikkiwordsmith, Dec 25, 2026: the server returned a creditId,
+// the banner showed, and the row was never on the board). Every
+// board write now goes through mutateDoc below: load a FRESH doc,
+// skip the change if it is already present (idempotency key for
+// credits, tx hash for tips / contributions, the stored value for
+// the pot contract address), apply it if absent, save, then
+// re-load after a short delay and verify the change is actually
+// present in the fresh read. If a concurrent writer clobbered it,
+// the change is re-applied onto the newest doc and saved again —
+// bounded retries with short increasing delays. If the change
+// still can't be confirmed, mutateDoc throws, so the action
+// returns an honest error instead of a false success. As a
+// read-side safety net, buildBoard also dedupes rows that share
+// an idempotency key or a tip tx hash (keeping the earliest), so
+// a rare double-apply during a repair can never double-count in
+// the feed, standings, or pot.
 
 const KEY = "kindness-credits:v2";
 const BLOB_PATH = "kindness-credits-v2.json";
@@ -485,6 +506,95 @@ export async function saveDoc(doc) {
   } catch (e) { /* in-memory only */ }
 }
 
+// ---------- write safety: mutateDoc ----------
+// The one safe way to change the shared doc (see the header's
+// write-safety note). Callers describe their change as two
+// functions over a doc:
+//   findPresent(doc) → the stored row / value proving the change
+//     is already in the doc, or null when it is absent. Credits
+//     are found by idempotency key, tips and pot contributions by
+//     tx hash, the pot contract address by its stored value.
+//   applyChange(doc) → mutates the doc to add the change and
+//     returns a result value (usually the new row). It re-runs on
+//     every attempt against the freshest doc, so any validation
+//     that reads the doc belongs inside it. It may be async.
+// mutateDoc loads a fresh doc; when the change is already present
+// it returns without saving ({ applied: false } — the caller maps
+// that to its duplicate response). Otherwise it applies the
+// change, saves, waits a short delay, and re-loads to verify the
+// change survived in a fresh read. A failed verification means a
+// concurrent writer saved a stale snapshot over this one, so the
+// loop re-applies onto the newest doc — up to MUTATE_MAX_ATTEMPTS
+// attempts with short increasing delays. When no attempt can be
+// confirmed it throws: the caller surfaces an honest error rather
+// than a success the board can't back up. Resolves
+// { doc, present, result, applied } — `doc` is the fresh doc the
+// change was confirmed in, `present` is findPresent's value from
+// that doc, `result` is the last applyChange return value (null
+// when the change was already present before this call), and
+// `applied` says whether THIS call put the change there. The
+// optional third argument swaps the store (the write-safety test
+// harness drives it with a fake store whose reads can be forced
+// stale); production callers omit it.
+const MUTATE_MAX_ATTEMPTS = 5;
+const MUTATE_VERIFY_DELAYS_MS = [150, 300, 600, 1200, 2000];
+const MUTATE_UNCONFIRMED_MESSAGE =
+  "That save couldn't be confirmed on the shared board — it may still land, so check the board before trying again.";
+
+function mutateSleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+export async function mutateDoc(findPresent, applyChange, store) {
+  const load = store && store.load ? store.load : loadDoc;
+  const save = store && store.save ? store.save : saveDoc;
+  let result = null;
+  for (let attempt = 0; attempt < MUTATE_MAX_ATTEMPTS; attempt += 1) {
+    const doc = normalizeDoc(await load());
+    const present = findPresent(doc);
+    if (present) return { doc, present, result, applied: result !== null };
+    result = await applyChange(doc);
+    await save(doc);
+    await mutateSleep(
+      MUTATE_VERIFY_DELAYS_MS[
+        Math.min(attempt, MUTATE_VERIFY_DELAYS_MS.length - 1)
+      ]
+    );
+    const fresh = normalizeDoc(await load());
+    const confirmed = findPresent(fresh);
+    if (confirmed) return { doc: fresh, present: confirmed, result, applied: true };
+  }
+  throw new Error(MUTATE_UNCONFIRMED_MESSAGE);
+}
+
+// Read-side safety net for the board: rows that share an
+// idempotency key, or share a tip / contribution tx hash, are one
+// logical write stored twice (a repair inside mutateDoc can
+// re-apply a change whose first save actually landed but whose
+// verification read was served stale). The board counts each
+// logical write once — the earliest stored row wins — so a
+// double-apply can never double-count in the feed, standings,
+// scores, or pot. Rows with neither key always pass through.
+function dedupeCreditRows(rows) {
+  const seenKeys = new Set();
+  const seenHashes = new Set();
+  const dropped = new Set();
+  const byEarliest = rows
+    .slice()
+    .sort((a, b) => a.createdAt - b.createdAt || a.id - b.id);
+  for (const row of byEarliest) {
+    const key = row.idempotencyKey ? String(row.idempotencyKey) : null;
+    const hash = row.txHash ? String(row.txHash).toLowerCase() : null;
+    if ((key && seenKeys.has(key)) || (hash && seenHashes.has(hash))) {
+      dropped.add(row);
+      continue;
+    }
+    if (key) seenKeys.add(key);
+    if (hash) seenHashes.add(hash);
+  }
+  return rows.filter((row) => !dropped.has(row));
+}
+
 // ---------- identity ----------
 // Quick Auth verification (same checks as the artifact build): the
 // token is a JWT issued by https://auth.farcaster.xyz, signed RS256.
@@ -756,7 +866,10 @@ function formatTipUnits(units) {
 }
 
 function buildBoard(doc) {
-  const rows = doc.credits.slice().sort((a, b) => b.createdAt - a.createdAt);
+  // Dedupe first (see dedupeCreditRows): every count below — feed,
+  // standings, scores, pot, Kindness paid — is computed from the
+  // deduped rows, so a double-stored write counts exactly once.
+  const rows = dedupeCreditRows(doc.credits).sort((a, b) => b.createdAt - a.createdAt);
   const now = Date.now();
   const weekStart = now - WEEK_MS;
   // The pot's calendar week (Mon 00:00 – Sun 23:59, Asia/Almaty),
@@ -1115,12 +1228,49 @@ export function applyNotificationEvent(doc, fid, event, details) {
   return false;
 }
 
+// Whether a webhook event's effect is already fully reflected in
+// the doc — the findPresent half of the webhook's mutateDoc call
+// (api/webhook.js). No-op events (unknown events, adds without
+// usable details, adds the URL pin rejects) count as settled: they
+// change nothing, so there is nothing to save or confirm.
+export function notificationEventSettled(doc, fid, event, details) {
+  normalizeDoc(doc);
+  if (event === "miniapp_added" || event === "frame_added" || event === "notifications_enabled") {
+    if (!details || !details.token || !details.url) return true;
+    if (!isNotificationUrl(details.url)) return true;
+    const cur = doc.notificationTokens[String(fid)];
+    return !!cur && cur.token === details.token && cur.url === details.url;
+  }
+  if (
+    event === "notifications_disabled" ||
+    event === "miniapp_removed" ||
+    event === "frame_removed"
+  ) {
+    return !doc.notificationTokens[String(fid)];
+  }
+  return true;
+}
+
+// Deletes one fid's stored notification token through mutateDoc:
+// the token store lives in the same shared doc as the board, so
+// even this small write must re-read and merge rather than save a
+// possibly stale snapshot over a fresh credit.
+async function deleteNotificationToken(fid) {
+  await mutateDoc(
+    (doc) => (doc.notificationTokens[String(fid)] ? null : true),
+    (doc) => {
+      delete doc.notificationTokens[String(fid)];
+      return true;
+    }
+  );
+}
+
 // Sends the recipient one mini app notification for a credit that has
 // already been written. Fire-and-forget by contract: every failure is
 // swallowed so the credit itself can never fail because of it. When
 // the notification endpoint lists the token under `invalidTokens`,
-// the stored token is deleted and the doc re-saved; a
-// `rateLimitedTokens` listing leaves the token untouched.
+// the stored token is deleted (through mutateDoc, like every board
+// write); a `rateLimitedTokens` listing leaves the token untouched.
 export async function sendCreditNotification(doc, args) {
   try {
     normalizeDoc(doc);
@@ -1129,8 +1279,7 @@ export async function sendCreditNotification(doc, args) {
     if (!isNotificationUrl(stored.url)) {
       // Defence in depth: a stored row whose URL is not Farcaster's
       // notification endpoint is never sent to — drop it instead.
-      delete doc.notificationTokens[String(args.recipientFid)];
-      await saveDoc(doc);
+      await deleteNotificationToken(args.recipientFid);
       return;
     }
     const ctrl = new AbortController();
@@ -1153,8 +1302,7 @@ export async function sendCreditNotification(doc, args) {
       const result = data && data.result ? data.result : data;
       const invalid = result ? result.invalidTokens : null;
       if (Array.isArray(invalid) && invalid.includes(stored.token)) {
-        delete doc.notificationTokens[String(args.recipientFid)];
-        await saveDoc(doc);
+        await deleteNotificationToken(args.recipientFid);
       }
     } finally {
       clearTimeout(timer);
@@ -1201,89 +1349,103 @@ async function giveCredit(args) {
   }
 
   const caller = await resolveCaller(args.auth);
-  const doc = await loadDoc();
 
-  const byKey = doc.credits.find((row) => row.idempotencyKey === idempotencyKey);
-  if (byKey) return { creditId: byKey.id, duplicate: true };
+  // The write goes through mutateDoc (see the write-safety note in
+  // the header): success returns only after the new row is
+  // confirmed present in a fresh read, so a concurrent writer's
+  // stale save can no longer erase a credit this call confirmed.
+  // Every guard below runs inside the mutation, against the
+  // freshest doc on each attempt; the recipient profile is
+  // resolved once, on the first attempt, after the idempotency
+  // check has had its chance to short-circuit.
+  let recipient = null;
+  const outcome = await mutateDoc(
+    (doc) => doc.credits.find((row) => row.idempotencyKey === idempotencyKey) || null,
+    async (doc) => {
+      if (!recipient) {
+        recipient = await resolveProfile(recipientFid);
+        if (!recipient) {
+          throw new Error(
+            "That Farcaster account couldn't be found — pick someone from the search results."
+          );
+        }
+        assertNotSelf(caller, recipient);
+      }
 
-  const recipient = await resolveProfile(recipientFid);
-  if (!recipient) {
-    throw new Error(
-      "That Farcaster account couldn't be found — pick someone from the search results."
-    );
-  }
-  assertNotSelf(caller, recipient);
+      const now = Date.now();
+      const mine = doc.credits.filter((row) => row.giverFid === caller.fid && row.kind === "credit");
+      const lastHour = mine.filter((row) => now - row.createdAt < 3600 * 1000);
+      if (lastHour.length >= RATE_LIMIT_PER_HOUR) {
+        throw new Error("That's a lot of kindness in one hour — take a breather and try again later.");
+      }
+      // Per-pair daily limit: one regular credit per giver → recipient
+      // per Asia/Almaty calendar day. `mine` holds only kind "credit"
+      // rows, so tips never count toward it — and recordTip carries
+      // no such check at all, so a tip to someone already thanked
+      // today still records.
+      const dayStartMs = calendarDayStartMs(now);
+      const thankedToday = mine.some(
+        (row) => row.recipientFid === recipientFid && row.createdAt >= dayStartMs
+      );
+      if (thankedToday) {
+        const who = recipient.username ? `@${recipient.username}` : (recipient.displayName ?? "them");
+        throw new Error(`You've already thanked ${who} today — you can thank them again tomorrow.`);
+      }
+      const pairToday = mine.filter(
+        (row) => row.recipientFid === recipientFid && now - row.createdAt < 24 * 3600 * 1000
+      );
+      if (pairToday.length >= PAIR_LIMIT_PER_DAY) {
+        throw new Error(
+          "You've thanked them plenty today — spread the kindness around and try them again tomorrow."
+        );
+      }
+      const duplicate = mine.find(
+        (row) =>
+          row.recipientFid === recipientFid &&
+          row.category === args.category &&
+          now - row.createdAt < DUPLICATE_WINDOW_MS
+      );
+      if (duplicate) {
+        throw new Error(
+          "You just thanked them for that — give it a little while before thanking them for the same thing again."
+        );
+      }
 
-  const now = Date.now();
-  const mine = doc.credits.filter((row) => row.giverFid === caller.fid && row.kind === "credit");
-  const lastHour = mine.filter((row) => now - row.createdAt < 3600 * 1000);
-  if (lastHour.length >= RATE_LIMIT_PER_HOUR) {
-    throw new Error("That's a lot of kindness in one hour — take a breather and try again later.");
-  }
-  // Per-pair daily limit: one regular credit per giver → recipient
-  // per Asia/Almaty calendar day. `mine` holds only kind "credit"
-  // rows, so tips never count toward it — and recordTip carries
-  // no such check at all, so a tip to someone already thanked
-  // today still records.
-  const dayStartMs = calendarDayStartMs(now);
-  const thankedToday = mine.some(
-    (row) => row.recipientFid === recipientFid && row.createdAt >= dayStartMs
+      const row = {
+        id: ++doc.seq,
+        kind: "credit",
+        giverFid: caller.fid,
+        giverUsername: caller.username,
+        giverDisplayName: caller.displayName,
+        giverPfpUrl: caller.pfpUrl,
+        giverVerified: true,
+        recipientFid: recipient.fid,
+        recipientUsername: recipient.username,
+        recipientDisplayName: recipient.displayName,
+        recipientPfpUrl: recipient.pfpUrl,
+        category: args.category,
+        note,
+        txHash: null,
+        tipToken: null,
+        tipAmount: null,
+        tipAddress: null,
+        potWeekId: null,
+        idempotencyKey,
+        createdAt: now
+      };
+      doc.credits.push(row);
+      return row;
+    }
   );
-  if (thankedToday) {
-    const who = recipient.username ? `@${recipient.username}` : (recipient.displayName ?? "them");
-    throw new Error(`You've already thanked ${who} today — you can thank them again tomorrow.`);
-  }
-  const pairToday = mine.filter(
-    (row) => row.recipientFid === recipientFid && now - row.createdAt < 24 * 3600 * 1000
-  );
-  if (pairToday.length >= PAIR_LIMIT_PER_DAY) {
-    throw new Error(
-      "You've thanked them plenty today — spread the kindness around and try them again tomorrow."
-    );
-  }
-  const duplicate = mine.find(
-    (row) =>
-      row.recipientFid === recipientFid &&
-      row.category === args.category &&
-      now - row.createdAt < DUPLICATE_WINDOW_MS
-  );
-  if (duplicate) {
-    throw new Error(
-      "You just thanked them for that — give it a little while before thanking them for the same thing again."
-    );
-  }
-
-  const row = {
-    id: ++doc.seq,
-    kind: "credit",
-    giverFid: caller.fid,
-    giverUsername: caller.username,
-    giverDisplayName: caller.displayName,
-    giverPfpUrl: caller.pfpUrl,
-    giverVerified: true,
-    recipientFid: recipient.fid,
-    recipientUsername: recipient.username,
-    recipientDisplayName: recipient.displayName,
-    recipientPfpUrl: recipient.pfpUrl,
-    category: args.category,
-    note,
-    txHash: null,
-    tipToken: null,
-    tipAmount: null,
-    tipAddress: null,
-    potWeekId: null,
-    idempotencyKey,
-    createdAt: now
-  };
-  doc.credits.push(row);
-  await saveDoc(doc);
+  const row = outcome.present;
+  if (!outcome.applied) return { creditId: row.id, duplicate: true };
   // Notify the recipient if they've added the app and enabled
-  // notifications. Strictly after the write; sendCreditNotification
-  // swallows every error, so a failed notification never fails the
-  // credit.
-  await sendCreditNotification(doc, {
+  // notifications. Strictly after the confirmed write;
+  // sendCreditNotification swallows every error, so a failed
+  // notification never fails the credit.
+  await sendCreditNotification(outcome.doc, {
     creditId: row.id,
-    recipientFid: recipient.fid,
+    recipientFid: row.recipientFid,
     giver: { username: caller.username, displayName: caller.displayName },
     category: args.category,
     note
@@ -1316,54 +1478,63 @@ async function recordTip(args) {
   }
 
   const caller = await resolveCaller(args.auth);
-  const doc = await loadDoc();
 
-  const byHash = doc.credits.find(
-    (row) => row.txHash !== null && row.txHash !== undefined &&
-      row.txHash.toLowerCase() === txHash.toLowerCase()
+  // Through mutateDoc like giveCredit: the tip row counts only
+  // once it is confirmed present in a fresh read. Presence is the
+  // tx hash — the same one-tip-per-hash guard as before.
+  let recipient = null;
+  const outcome = await mutateDoc(
+    (doc) =>
+      doc.credits.find(
+        (row) => row.txHash !== null && row.txHash !== undefined &&
+          row.txHash.toLowerCase() === txHash.toLowerCase()
+      ) || null,
+    async (doc) => {
+      if (!recipient) {
+        recipient = await resolveProfile(recipientFid);
+        if (!recipient) {
+          throw new Error(
+            "That Farcaster account couldn't be found — pick someone from the search results."
+          );
+        }
+        assertNotSelf(caller, recipient);
+        // Self-tip by wallet: the destination being one of the giver's own
+        // verified Farcaster addresses is a self-tip too, whether the
+        // address was auto-filled from a profile or pasted by hand.
+        const destLower = toAddress.toLowerCase();
+        if ((caller.verifiedEthAddresses || []).some((a) => a.toLowerCase() === destLower)) {
+          throw new Error("That's your own wallet address — tipping yourself doesn't count.");
+        }
+      }
+
+      const row = {
+        id: ++doc.seq,
+        kind: "tip",
+        giverFid: caller.fid,
+        giverUsername: caller.username,
+        giverDisplayName: caller.displayName,
+        giverPfpUrl: caller.pfpUrl,
+        giverVerified: true,
+        recipientFid: recipient.fid,
+        recipientUsername: recipient.username,
+        recipientDisplayName: recipient.displayName,
+        recipientPfpUrl: recipient.pfpUrl,
+        category: "tip",
+        note: "",
+        txHash: txHash.toLowerCase(),
+        tipToken: args.token,
+        tipAmount: amount,
+        tipAddress: toAddress,
+        potWeekId: null,
+        idempotencyKey: null,
+        createdAt: Date.now()
+      };
+      doc.credits.push(row);
+      return row;
+    }
   );
-  if (byHash) return { creditId: byHash.id, duplicate: true };
-
-  const recipient = await resolveProfile(recipientFid);
-  if (!recipient) {
-    throw new Error(
-      "That Farcaster account couldn't be found — pick someone from the search results."
-    );
-  }
-  assertNotSelf(caller, recipient);
-  // Self-tip by wallet: the destination being one of the giver's own
-  // verified Farcaster addresses is a self-tip too, whether the
-  // address was auto-filled from a profile or pasted by hand.
-  const destLower = toAddress.toLowerCase();
-  if ((caller.verifiedEthAddresses || []).some((a) => a.toLowerCase() === destLower)) {
-    throw new Error("That's your own wallet address — tipping yourself doesn't count.");
-  }
-
-  const row = {
-    id: ++doc.seq,
-    kind: "tip",
-    giverFid: caller.fid,
-    giverUsername: caller.username,
-    giverDisplayName: caller.displayName,
-    giverPfpUrl: caller.pfpUrl,
-    giverVerified: true,
-    recipientFid: recipient.fid,
-    recipientUsername: recipient.username,
-    recipientDisplayName: recipient.displayName,
-    recipientPfpUrl: recipient.pfpUrl,
-    category: "tip",
-    note: "",
-    txHash: txHash.toLowerCase(),
-    tipToken: args.token,
-    tipAmount: amount,
-    tipAddress: toAddress,
-    potWeekId: null,
-    idempotencyKey: null,
-    createdAt: Date.now()
-  };
-  doc.credits.push(row);
-  await saveDoc(doc);
-  return { creditId: row.id, duplicate: false };
+  if (!outcome.applied) return { creditId: outcome.present.id, duplicate: true };
+  return { creditId: outcome.present.id, duplicate: false };
 }
 
 // ---------- verified tip backfill ----------
@@ -1405,12 +1576,6 @@ const VERIFIED_TIP_BACKFILL = [
 ];
 
 async function backfillVerifiedTips() {
-  const doc = await loadDoc();
-  const presentHashes = new Set(
-    doc.credits
-      .map((row) => (row.txHash ? String(row.txHash).toLowerCase() : null))
-      .filter((h) => typeof h === "string")
-  );
   const first = VERIFIED_TIP_BACKFILL[0];
   const giverProfile = await resolveProfile(first.giverFid);
   const giver = {
@@ -1419,47 +1584,74 @@ async function backfillVerifiedTips() {
     displayName: giverProfile ? giverProfile.displayName : null,
     pfpUrl: giverProfile ? giverProfile.pfpUrl : null
   };
-  let inserted = 0;
-  let alreadyPresent = 0;
-  const creditIds = [];
-  for (const entry of VERIFIED_TIP_BACKFILL) {
-    if (presentHashes.has(entry.txHash.toLowerCase())) {
-      alreadyPresent += 1;
-      continue;
+  // Recipient profiles are resolved once and reused across
+  // mutateDoc attempts.
+  const recipientProfiles = new Map();
+  // Through mutateDoc: the backfill counts as done only once a
+  // fresh read shows BOTH tip hashes on the board.
+  const outcome = await mutateDoc(
+    (doc) =>
+      VERIFIED_TIP_BACKFILL.every((entry) =>
+        doc.credits.some(
+          (row) => row.txHash && String(row.txHash).toLowerCase() === entry.txHash.toLowerCase()
+        )
+      )
+        ? true
+        : null,
+    async (doc) => {
+      const presentHashes = new Set(
+        doc.credits
+          .map((row) => (row.txHash ? String(row.txHash).toLowerCase() : null))
+          .filter((h) => typeof h === "string")
+      );
+      let inserted = 0;
+      const creditIds = [];
+      for (const entry of VERIFIED_TIP_BACKFILL) {
+        if (presentHashes.has(entry.txHash.toLowerCase())) continue;
+        if (!recipientProfiles.has(entry.recipientFid)) {
+          recipientProfiles.set(entry.recipientFid, await resolveProfile(entry.recipientFid));
+        }
+        const recipientProfile = recipientProfiles.get(entry.recipientFid);
+        const row = {
+          id: ++doc.seq,
+          kind: "tip",
+          giverFid: giver.fid,
+          giverUsername: giver.username,
+          giverDisplayName: giver.displayName,
+          giverPfpUrl: giver.pfpUrl,
+          giverVerified: true,
+          recipientFid: entry.recipientFid,
+          recipientUsername:
+            recipientProfile && recipientProfile.username
+              ? recipientProfile.username
+              : entry.recipientUsernameFallback,
+          recipientDisplayName: recipientProfile ? recipientProfile.displayName : null,
+          recipientPfpUrl: recipientProfile ? recipientProfile.pfpUrl : null,
+          category: "tip",
+          note: "",
+          txHash: entry.txHash.toLowerCase(),
+          tipToken: entry.token,
+          tipAmount: entry.amount,
+          tipAddress: entry.toAddress,
+          potWeekId: null,
+          idempotencyKey: null,
+          createdAt: Date.parse(entry.createdAt)
+        };
+        doc.credits.push(row);
+        inserted += 1;
+        creditIds.push(row.id);
+        presentHashes.add(entry.txHash.toLowerCase());
+      }
+      return { inserted, creditIds };
     }
-    const recipientProfile = await resolveProfile(entry.recipientFid);
-    const row = {
-      id: ++doc.seq,
-      kind: "tip",
-      giverFid: giver.fid,
-      giverUsername: giver.username,
-      giverDisplayName: giver.displayName,
-      giverPfpUrl: giver.pfpUrl,
-      giverVerified: true,
-      recipientFid: entry.recipientFid,
-      recipientUsername:
-        recipientProfile && recipientProfile.username
-          ? recipientProfile.username
-          : entry.recipientUsernameFallback,
-      recipientDisplayName: recipientProfile ? recipientProfile.displayName : null,
-      recipientPfpUrl: recipientProfile ? recipientProfile.pfpUrl : null,
-      category: "tip",
-      note: "",
-      txHash: entry.txHash.toLowerCase(),
-      tipToken: entry.token,
-      tipAmount: entry.amount,
-      tipAddress: entry.toAddress,
-      potWeekId: null,
-      idempotencyKey: null,
-      createdAt: Date.parse(entry.createdAt)
-    };
-    doc.credits.push(row);
-    inserted += 1;
-    creditIds.push(row.id);
-    presentHashes.add(entry.txHash.toLowerCase());
-  }
-  if (inserted > 0) await saveDoc(doc);
-  return { inserted, alreadyPresent, creditIds };
+  );
+  const inserted = outcome.result ? outcome.result.inserted : 0;
+  const creditIds = outcome.result ? outcome.result.creditIds : [];
+  return {
+    inserted,
+    alreadyPresent: VERIFIED_TIP_BACKFILL.length - inserted,
+    creditIds
+  };
 }
 
 // ---------- pot escrow (record + finalize) ----------
@@ -1485,60 +1677,66 @@ async function recordPotContribution(args) {
   }
 
   const caller = await resolveCaller(args.auth);
-  const doc = await loadDoc();
-  normalizeDoc(doc);
 
-  const byHash = doc.credits.find(
-    (row) => row.txHash !== null && row.txHash !== undefined &&
-      row.txHash.toLowerCase() === txHash.toLowerCase()
+  // Through mutateDoc: the contribution counts only once its row
+  // is confirmed present in a fresh read. Presence is the tx
+  // hash — the same one-row-per-transaction guard as before.
+  const outcome = await mutateDoc(
+    (doc) =>
+      doc.credits.find(
+        (row) => row.txHash !== null && row.txHash !== undefined &&
+          row.txHash.toLowerCase() === txHash.toLowerCase()
+      ) || null,
+    (doc) => {
+      normalizeDoc(doc);
+      const now = Date.now();
+      if (now < WEEKLY_KINDNESS_POT_ESCROW_START_MS) {
+        throw new Error(
+          "The on-chain pot opens Monday, Dec 21 — contributions aren't being recorded yet."
+        );
+      }
+      const currentWeekId = Math.floor(calendarWeekRange(now).startMs / 1000);
+      if (weekId !== currentWeekId) {
+        throw new Error(
+          "That contribution is for a different week — reopen the app so it records against the current week's pot."
+        );
+      }
+      const fin = (doc.potFinalizations || []).find((f) => f.weekId === weekId);
+      if (fin) {
+        throw new Error("This week's pot has already been finalized — contributions are closed.");
+      }
+
+      const row = {
+        id: ++doc.seq,
+        kind: "pot",
+        giverFid: caller.fid,
+        giverUsername: caller.username,
+        giverDisplayName: caller.displayName,
+        giverPfpUrl: caller.pfpUrl,
+        giverVerified: true,
+        // A contribution is to the pot, not to a person: the contributor
+        // fills the recipient snapshot too. buildBoard excludes kind
+        // "pot" rows from every person aggregate, so this never scores.
+        recipientFid: caller.fid,
+        recipientUsername: caller.username,
+        recipientDisplayName: caller.displayName,
+        recipientPfpUrl: caller.pfpUrl,
+        category: "pot",
+        note: "",
+        txHash: txHash.toLowerCase(),
+        tipToken: "USDC",
+        tipAmount: amount,
+        tipAddress: null,
+        potWeekId: weekId,
+        idempotencyKey: null,
+        createdAt: now
+      };
+      doc.credits.push(row);
+      return row;
+    }
   );
-  if (byHash) return { creditId: byHash.id, duplicate: true };
-
-  const now = Date.now();
-  if (now < WEEKLY_KINDNESS_POT_ESCROW_START_MS) {
-    throw new Error(
-      "The on-chain pot opens Monday, Dec 21 — contributions aren't being recorded yet."
-    );
-  }
-  const currentWeekId = Math.floor(calendarWeekRange(now).startMs / 1000);
-  if (weekId !== currentWeekId) {
-    throw new Error(
-      "That contribution is for a different week — reopen the app so it records against the current week's pot."
-    );
-  }
-  const fin = (doc.potFinalizations || []).find((f) => f.weekId === weekId);
-  if (fin) {
-    throw new Error("This week's pot has already been finalized — contributions are closed.");
-  }
-
-  const row = {
-    id: ++doc.seq,
-    kind: "pot",
-    giverFid: caller.fid,
-    giverUsername: caller.username,
-    giverDisplayName: caller.displayName,
-    giverPfpUrl: caller.pfpUrl,
-    giverVerified: true,
-    // A contribution is to the pot, not to a person: the contributor
-    // fills the recipient snapshot too. buildBoard excludes kind
-    // "pot" rows from every person aggregate, so this never scores.
-    recipientFid: caller.fid,
-    recipientUsername: caller.username,
-    recipientDisplayName: caller.displayName,
-    recipientPfpUrl: caller.pfpUrl,
-    category: "pot",
-    note: "",
-    txHash: txHash.toLowerCase(),
-    tipToken: "USDC",
-    tipAmount: amount,
-    tipAddress: null,
-    potWeekId: weekId,
-    idempotencyKey: null,
-    createdAt: now
-  };
-  doc.credits.push(row);
-  await saveDoc(doc);
-  return { creditId: row.id, duplicate: false };
+  if (!outcome.applied) return { creditId: outcome.present.id, duplicate: true };
+  return { creditId: outcome.present.id, duplicate: false };
 }
 
 // Marks one pot week as finalized on-chain, after the owner's
@@ -1576,8 +1774,6 @@ async function markPotFinalized(args) {
   if (caller.fid !== POT_OWNER_FID) {
     throw new Error("Only the pot owner can finalize a week.");
   }
-  const doc = await loadDoc();
-  normalizeDoc(doc);
 
   const weekStartMs = weekId * 1000;
   if (weekStartMs < WEEKLY_KINDNESS_POT_ESCROW_START_MS) {
@@ -1590,32 +1786,44 @@ async function markPotFinalized(args) {
     throw new Error("That week hasn't ended yet — finalize it after Sunday night.");
   }
 
-  const existingFin = (doc.potFinalizations || []).find((f) => f.weekId === weekId);
-  if (existingFin) {
-    if (String(existingFin.txHash).toLowerCase() === txHash.toLowerCase()) {
-      return { ok: true, duplicate: true };
+  // Through mutateDoc: the finalization record counts only once
+  // it is confirmed present in a fresh read. Winners' profiles
+  // are resolved once and reused across attempts.
+  let winners = null;
+  const outcome = await mutateDoc(
+    (doc) =>
+      (doc.potFinalizations || []).find(
+        (f) => f.weekId === weekId && String(f.txHash).toLowerCase() === txHash.toLowerCase()
+      ) || null,
+    async (doc) => {
+      normalizeDoc(doc);
+      const existingFin = (doc.potFinalizations || []).find((f) => f.weekId === weekId);
+      if (existingFin) {
+        throw new Error("That week has already been finalized on-chain.");
+      }
+      if (!winners) {
+        winners = [];
+        for (const winner of args.winners) {
+          const profile = await resolveProfile(winner.fid);
+          winners.push({
+            fid: winner.fid,
+            username: profile ? profile.username : null,
+            address: winner.address,
+            amountUsdc: winner.amountUsdc.trim()
+          });
+        }
+      }
+      const fin = {
+        weekId,
+        txHash: txHash.toLowerCase(),
+        winners,
+        createdAt: Date.now()
+      };
+      doc.potFinalizations.push(fin);
+      return fin;
     }
-    throw new Error("That week has already been finalized on-chain.");
-  }
-
-  const winners = [];
-  for (const winner of args.winners) {
-    const profile = await resolveProfile(winner.fid);
-    winners.push({
-      fid: winner.fid,
-      username: profile ? profile.username : null,
-      address: winner.address,
-      amountUsdc: winner.amountUsdc.trim()
-    });
-  }
-
-  doc.potFinalizations.push({
-    weekId,
-    txHash: txHash.toLowerCase(),
-    winners,
-    createdAt: Date.now()
-  });
-  await saveDoc(doc);
+  );
+  if (!outcome.applied) return { ok: true, duplicate: true };
   return { ok: true, duplicate: false };
 }
 
@@ -1711,9 +1919,29 @@ async function setPotContractAddress(args) {
     );
   }
 
-  doc.potContractAddress = address;
-  doc.potContractTxHash = txHash.toLowerCase();
-  await saveDoc(doc);
+  // Store through mutateDoc: the address counts as set only once
+  // a fresh read shows it stored. Presence is the stored value
+  // itself; a different address landing first is rejected inside
+  // the mutation, against the freshest doc.
+  const outcome = await mutateDoc(
+    (d) =>
+      d.potContractAddress &&
+      d.potContractAddress.toLowerCase() === address.toLowerCase()
+        ? d.potContractAddress
+        : null,
+    (d) => {
+      normalizeDoc(d);
+      if (d.potContractAddress) {
+        throw new Error("A pot contract is already set — it can't be replaced from the app.");
+      }
+      d.potContractAddress = address;
+      d.potContractTxHash = txHash.toLowerCase();
+      return address;
+    }
+  );
+  if (!outcome.applied) {
+    return { ok: true, duplicate: true, contractAddress: outcome.present };
+  }
   return { ok: true, duplicate: false, contractAddress: address };
 }
 
@@ -1904,8 +2132,10 @@ async function resolvePotContributor(addressLower, candidateFids) {
   return null;
 }
 
-// One reconciliation pass over the doc. Mutates doc.credits and
-// doc.potChainSyncLastBlock and saves when either changed.
+// One reconciliation pass over the doc. Each chunk's inserts and
+// watermark advance are written through mutateDoc (confirmed in a
+// fresh read, or not at all), and the caller's doc is updated from
+// the confirmed doc so the board response includes the inserts.
 // Throws on RPC/store errors — the wrapper below swallows them.
 async function runPotChainSync(doc) {
   const contractAddress = doc.potContractAddress;
@@ -1941,9 +2171,18 @@ async function runPotChainSync(doc) {
   if (target <= watermark) {
     // Nothing to scan — but pin a first-run watermark so the
     // start block is stored even before any chunk is scanned.
+    // Through mutateDoc like every board write; a failure here
+    // throws to the wrapper, which swallows it — the board read
+    // is unaffected and the next read retries the pin.
     if (doc.potChainSyncLastBlock !== watermark) {
-      doc.potChainSyncLastBlock = watermark;
-      await saveDoc(doc);
+      const pinned = await mutateDoc(
+        (d) => (d.potChainSyncLastBlock === watermark ? true : null),
+        (d) => {
+          d.potChainSyncLastBlock = watermark;
+          return true;
+        }
+      );
+      doc.potChainSyncLastBlock = pinned.doc.potChainSyncLastBlock;
     }
     return;
   }
@@ -1978,6 +2217,12 @@ async function runPotChainSync(doc) {
       cursor + 1,
       chunkEnd
     );
+    // This chunk's inserts are collected first and written at the
+    // end of the chunk through mutateDoc (ids are assigned there,
+    // from the fresh doc's seq): the chunk's rows and its
+    // watermark advance land — and are confirmed — together, or
+    // not at all.
+    const chunkRows = [];
     for (const log of logs) {
       if (!log || log.removed === true) continue;
       const topics = Array.isArray(log.topics) ? log.topics : [];
@@ -2018,8 +2263,7 @@ async function runPotChainSync(doc) {
       if (tsSec === null) return;
       const profile = await resolvePotContributor(fromAddress, candidateFids);
       const displayName = profile ? profile.displayName : shortAddress(fromAddress);
-      doc.credits.push({
-        id: ++doc.seq,
+      chunkRows.push({
         kind: "pot",
         giverFid: profile ? profile.fid : null,
         giverUsername: profile ? profile.username : null,
@@ -2047,10 +2291,50 @@ async function runPotChainSync(doc) {
       });
       knownTx.add(txHash);
     }
+    // Write the chunk through mutateDoc: presence is every chunk
+    // row's tx hash stored AND the watermark at chunkEnd. If the
+    // write can't be confirmed, mutateDoc throws — the wrapper
+    // swallows it, the stored watermark stays behind this chunk,
+    // and the next getBoard retries the chunk (its inserts dedupe
+    // by tx hash, so a partially landed chunk can't double-count).
+    const synced = await mutateDoc(
+      (d) => {
+        const wm =
+          typeof d.potChainSyncLastBlock === "number" ? d.potChainSyncLastBlock : -1;
+        const allIn = chunkRows.every((r) =>
+          d.credits.some(
+            (c) => c.txHash && String(c.txHash).toLowerCase() === r.txHash
+          )
+        );
+        return allIn && wm >= chunkEnd ? true : null;
+      },
+      (d) => {
+        for (const r of chunkRows) {
+          if (
+            !d.credits.some(
+              (c) => c.txHash && String(c.txHash).toLowerCase() === r.txHash
+            )
+          ) {
+            d.credits.push({ ...r, id: ++d.seq });
+          }
+        }
+        if (
+          typeof d.potChainSyncLastBlock !== "number" ||
+          d.potChainSyncLastBlock < chunkEnd
+        ) {
+          d.potChainSyncLastBlock = chunkEnd;
+        }
+        return true;
+      }
+    );
+    // Keep the caller's doc in step with the confirmed write:
+    // getBoard builds its response from it, so it must carry the
+    // rows this run just landed.
+    doc.credits = synced.doc.credits;
+    doc.seq = synced.doc.seq;
+    doc.potChainSyncLastBlock = synced.doc.potChainSyncLastBlock;
     cursor = chunkEnd;
     chunks += 1;
-    doc.potChainSyncLastBlock = cursor;
-    await saveDoc(doc);
   }
 }
 
