@@ -26,8 +26,8 @@ transaction confirms.
   - `theme.css`, `main.tsx`.
 - `api/actions.js` — the Vercel function implementing the actions
   (`getBoard`, `searchUsers`, `getRecipientWallets`, `giveCredit`,
-  `recordTip`, `backfillVerifiedTips`, `recordPotContribution`,
-  `markPotFinalized`), ported 1:1 from the artifact's
+  `suggestCategory`, `recordTip`, `backfillVerifiedTips`,
+  `recordPotContribution`, `markPotFinalized`), ported 1:1 from the artifact's
   TypeScript server: same validation limits, guard order, and error
   messages. `backfillVerifiedTips` is a one-off, idempotent backfill
   of two owner-verified Dec 14, 2026 tips (1 USDC each from @bhammond
@@ -296,10 +296,8 @@ on a write that had actually landed. Fixes, all in this package:
   `{ action: "backfillVerifiedTips", args: {} }` to `/api/actions`
   once to land it on the production board.
 
-Reason chips are now multi-select: tapping toggles a reason on/off
-and at least one must be picked. New reason `leap` — "Quantum
-leap" (Rocket icon), right after "Shared knowledge", for original
-ideas that move the whole conversation forward. `giveCredit`
+Reason chips are multi-select: tapping toggles a reason on/off
+and at least one must be picked. `giveCredit`
 accepts `categories` (1+ valid ids; an empty array is rejected) as
 well as the legacy single `category`; rows store `categories: [...]`
 and `category` = the first entry. Feed rows and the thank-you
@@ -307,6 +305,20 @@ notification body show all picked labels joined with " · "; older
 rows render exactly as before. A credit still counts once —
 standings, Social Credit Score, pot math, and the per-pair daily
 limit are unchanged.
+
+The short-lived `leap` ("Quantum leap") chip was removed the same
+day it shipped: the eight reasons above are the whole list again
+and `giveCredit` rejects `leap` as an unknown category. In its
+place, the Give tab has a "Suggest a new reason" field: any
+signed-in member can propose a category via the new
+`suggestCategory` action (Quick Auth required; text trimmed to
+2–60 chars; an identical repeat from the same fid within 24 hours
+is rejected; the write goes through `mutateDoc` like every board
+write). Suggestions are stored in `doc.categorySuggestions`, and
+`getBoard` returns them ONLY when the read carries a Quick Auth
+token that verifies as the app owner (fid 3354673) — the owner's
+Give tab lists them (newest first, latest 20); no other caller
+ever receives the list.
 
 ## Deploy
 

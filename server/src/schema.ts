@@ -123,6 +123,23 @@ export const potSettings = sqliteTable("pot_settings", {
   value: text("value").notNull(),
 });
 
+// Member-suggested reason categories (Dec 27, 2026): one row per
+// suggestion from the Give tab's "Suggest a new reason" field. The
+// suggester's identity is a snapshot resolved server-side from their
+// verified Quick Auth token, exactly like a credit's giver columns.
+// Suggestions are not credits: they never score, and getBoard only
+// ever returns them to the app owner (fid 3354673).
+export const categorySuggestions = sqliteTable("category_suggestions", {
+  id: text("id").primaryKey(),
+  fid: integer("fid").notNull(),
+  username: text("username"),
+  displayName: text("display_name"),
+  text: text("text").notNull(),
+  createdAt: integer("created_at", { mode: "timestamp_ms" })
+    .notNull()
+    .$defaultFn(() => new Date()),
+});
+
 export const notificationTokens = sqliteTable("notification_tokens", {
   fid: integer("fid").primaryKey(),
   token: text("token").notNull(),

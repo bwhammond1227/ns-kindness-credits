@@ -26,7 +26,8 @@ function SafeAreaTopScrim() {
 }
 
 // Input limits below mirror the server request schema in api/actions.js
-// (search query max 40, note max 120, tip amount max 16, address 42 chars)
+// (search query max 40, note max 120, tip amount max 16, address 42 chars,
+// category suggestion 2–60 chars)
 // — the artifact build injected them from the schema via a macro; the
 // values are written out here so the page and the server can't disagree.
 import {
@@ -43,7 +44,6 @@ Gift,
 Handshake,
 Heart,
 Repeat,
-Rocket,
 Rss,
 Search,
 Sun,
@@ -87,7 +87,7 @@ type WeeklyStanding = {
   earliestMs: number;
 };
 type SearchUser = Awaited<ReturnType<typeof api.searchUsers>>["users"][number];
-type CategoryId = "helped" | "intro" | "generous" | "fixed" | "gear" | "knowledge" | "leap" | "fed" | "day";
+type CategoryId = "helped" | "intro" | "generous" | "fixed" | "gear" | "knowledge" | "fed" | "day";
 type AuthPayload = { token: string };
 
 const CATEGORIES: { id: CategoryId; label: string; cast: string; Icon: typeof Handshake }[] = [
@@ -97,7 +97,6 @@ const CATEGORIES: { id: CategoryId; label: string; cast: string; Icon: typeof Ha
   { id: "fixed", label: "Fixed it", cast: "for fixing it", Icon: Wrench },
   { id: "gear", label: "Lent gear", cast: "for lending me gear", Icon: Backpack },
   { id: "knowledge", label: "Shared knowledge", cast: "for sharing what you know", Icon: BookOpen },
-  { id: "leap", label: "Quantum leap", cast: "for a quantum leap", Icon: Rocket },
   { id: "fed", label: "Fed me", cast: "for feeding me", Icon: UtensilsCrossed },
   { id: "day", label: "Made my day", cast: "for making my day", Icon: Sun },
 ];
@@ -656,7 +655,6 @@ function loadStoredPendingPot(): PendingPot | null {
 
 export function App() {
   const queryClient = useQueryClient();
-  const board = useQuery({ queryKey: ["board"], queryFn: () => api.getBoard({}) });
   const invalidate = () => queryClient.invalidateQueries({ queryKey: ["board"] });
 
   // ----- identity -----
@@ -687,6 +685,24 @@ export function App() {
     const token = await getQuickAuthToken();
     return token ? { token } : null;
   }
+
+  // ----- board -----
+  // The board is public, but the read carries the viewer's Quick
+  // Auth token once they're signed in: the server includes the
+  // member-suggested categories (categorySuggestions) only when
+  // that token verifies as the app owner. The query key carries
+  // the fid so the board refetches with auth as soon as the
+  // signed-in user is detected.
+  const board = useQuery({
+    queryKey: ["board", fcUser?.fid ?? null],
+    queryFn: async () => {
+      if (fcUser) {
+        const auth = await buildAuth();
+        if (auth) return api.getBoard({ auth });
+      }
+      return api.getBoard({});
+    },
+  });
 
   // ----- "get notified" prompt -----
   // Shown only inside a Farcaster client (fcUser present): adding the
@@ -786,6 +802,60 @@ export function App() {
   );
   const [note, setNote] = useState("");
   const [formError, setFormError] = useState<string | null>(null);
+
+  // ----- suggest a new reason -----
+  // A compact expandable field under the reason chips: members
+  // propose new categories instead of picking from a fixed list
+  // forever. Suggestions go to the owner (only the owner's board
+  // read ever returns the list). After a successful submit the
+  // field collapses and a short thanks shows in its place.
+  const [suggestOpen, setSuggestOpen] = useState(false);
+  const [suggestText, setSuggestText] = useState("");
+  const [suggestError, setSuggestError] = useState<string | null>(null);
+  const [suggestThanks, setSuggestThanks] = useState(false);
+  const suggestThanksTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const suggestMutation = useMutation({
+    mutationFn: async (vars: { auth: AuthPayload; text: string }) =>
+      withUnconfirmedRetry(() => api.suggestCategory(vars)),
+    onError: (error) => {
+      setSuggestError(
+        error instanceof Error ? error.message : "That suggestion didn't go through — try again.",
+      );
+    },
+    onSuccess: () => {
+      setSuggestText("");
+      setSuggestError(null);
+      setSuggestOpen(false);
+      setSuggestThanks(true);
+      if (suggestThanksTimer.current) clearTimeout(suggestThanksTimer.current);
+      suggestThanksTimer.current = setTimeout(() => setSuggestThanks(false), 4000);
+      invalidate();
+    },
+  });
+
+  async function submitSuggest(e: FormEvent) {
+    e.preventDefault();
+    setSuggestError(null);
+    const text = suggestText.trim();
+    if (text.length < 2) {
+      setSuggestError("That suggestion is too short — give it a few more characters.");
+      return;
+    }
+    if (text.length > 60) {
+      setSuggestError("Keep the suggestion to 60 characters or fewer.");
+      return;
+    }
+    const auth = await buildAuth();
+    if (!auth) {
+      setSuggestError(
+        fcUser
+          ? "Your Farcaster sign-in didn't come through — reopen the app in Farcaster and try again."
+          : "Suggesting is verified with your Farcaster account — open the app inside Farcaster to suggest a reason.",
+      );
+      return;
+    }
+    suggestMutation.mutate({ auth, text });
+  }
   const [lastGiven, setLastGiven] = useState<{
     creditId: number;
     fid: number;
@@ -2891,6 +2961,85 @@ export function App() {
                 </button>
               );
             })}
+          </div>
+
+          {/* Suggest a new reason — members propose categories;
+              the owner reviews them (the list below only ever
+              renders for the owner, because only the owner's board
+              read carries it). */}
+          <div className="mt-3">
+            {suggestThanks ? (
+              <p className="m-0 text-sm font-bold" role="status" style={{ color: "var(--dim)" }}>
+                Thanks — suggestion noted.
+              </p>
+            ) : !suggestOpen ? (
+              <button
+                type="button"
+                aria-expanded={false}
+                onClick={() => {
+                  setSuggestOpen(true);
+                  setSuggestError(null);
+                }}
+                className="text-sm font-bold underline"
+                style={{ color: "var(--accent)" }}
+              >
+                Suggest a new reason
+              </button>
+            ) : (
+              <form onSubmit={(e) => void submitSuggest(e)}>
+                <label htmlFor="suggestInput" className="block text-sm font-bold mb-1.5">
+                  Suggest a new reason
+                </label>
+                <div className="flex gap-2">
+                  <input
+                    minLength={2}
+                    maxLength={60}
+                    id="suggestInput"
+                    type="text"
+                    autoComplete="off"
+                    placeholder="e.g. Came up with a big idea"
+                    value={suggestText}
+                    onChange={(e) => setSuggestText(e.target.value)}
+                    className="flex-1 min-w-0 rounded-xl px-3 py-2.5 text-[15px]"
+                    style={{ background: "var(--bg)", border: "1px solid var(--border)", color: "var(--text)" }}
+                  />
+                  <button
+                    type="submit"
+                    disabled={suggestMutation.isPending}
+                    className="rounded-xl px-4 py-2.5 font-extrabold text-sm disabled:opacity-60 shrink-0"
+                    style={{ background: "var(--accent)", color: "var(--on-accent)" }}
+                  >
+                    {suggestMutation.isPending ? "Sending…" : "Submit"}
+                  </button>
+                </div>
+                {suggestError ? (
+                  <p className="m-0 mt-1.5 text-sm" style={{ color: "var(--danger)" }} role="alert">
+                    {suggestError}
+                  </p>
+                ) : null}
+              </form>
+            )}
+            {board.data?.categorySuggestions && board.data.categorySuggestions.length > 0 ? (
+              <div className="mt-3">
+                <span className="block text-xs font-bold mb-1" style={{ color: "var(--dim)" }}>
+                  Suggested reasons
+                </span>
+                <ul className="m-0 p-0 list-none">
+                  {board.data.categorySuggestions.slice(0, 20).map((s) => (
+                    <li key={s.id} className="text-sm py-0.5">
+                      {s.username ? (
+                        <b style={{ color: "var(--dim)" }}>@{s.username}</b>
+                      ) : (
+                        <b style={{ color: "var(--dim)" }}>
+                          {s.displayName ?? `Farcaster member #${s.fid}`}
+                        </b>
+                      )}{" "}
+                      {s.text}
+                    </li>
+                  ))}
+                </ul>
+              </div>
+            ) : null}
           </div>
 
           <label htmlFor="noteInput" className="block text-sm font-bold mt-4 mb-1.5">
