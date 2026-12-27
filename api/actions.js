@@ -347,6 +347,18 @@ const WEEKLY_KINDNESS_POT_ESCROW_START_MS = wallMidnightToUtcMs(
 // contract's owner is his wallet (0x222f…3969, his verified Farcaster
 // wallet); markPotFinalized accepts calls only from this fid.
 const POT_OWNER_FID = 3354673;
+// Pot winner exclusions, by week: a pot week's weekId (its Monday
+// 00:00 Asia/Almaty as unix seconds) mapped to the fids that cannot
+// win that week's pot. Exactly one entry: week 1 (Dec 21–27, 2026)
+// excludes fid 37 (@balajis.eth), at Ben's request. buildPotLeaders
+// drops an excluded fid from that week's leaders before ranking, so
+// the finalize winner list — which derives from those leaders —
+// excludes him too. The exclusion is pot-only: his credits still
+// count in standings, scores, Most Thanked, the feed, and Kindness
+// paid. Every other week has no exclusions.
+const POT_WEEK_EXCLUDED_FIDS = {
+  1797793200: [37]
+};
 // Pot contributor chain sync (see syncPotContributionsFromChain
 // below): keccak256("Contributed(uint256,address,uint256)") — the
 // KindnessPot contract's contribution event topic; the block its
@@ -1040,9 +1052,14 @@ function buildBoard(doc, viewerFid) {
   );
   // Top 3 by credits received in a pot week, ties broken by earliest
   // received in that week. The same builder serves the current week
-  // and the previous (finalize) week.
-  const buildPotLeaders = (countMap, earliestMap, weekStartMs) =>
-    Array.from(people.values())
+  // and the previous (finalize) week. Fids excluded for the week
+  // (POT_WEEK_EXCLUDED_FIDS, keyed by the week's weekId) are dropped
+  // before ranking, so they can neither place nor be finalized.
+  const buildPotLeaders = (countMap, earliestMap, weekStartMs) => {
+    const excludedFids =
+      POT_WEEK_EXCLUDED_FIDS[Math.floor(weekStartMs / 1000)] || [];
+    return Array.from(people.values())
+      .filter((p) => !excludedFids.includes(p.fid))
       .filter((p) => (countMap.get(p.key) || 0) > 0)
       .sort((a, b) => {
         const ca = countMap.get(a.key) || 0;
@@ -1069,6 +1086,7 @@ function buildBoard(doc, viewerFid) {
           earliestMap.has(p.key) ? earliestMap.get(p.key) : weekStartMs
         ).toISOString()
       }));
+  };
   const potLeaders = buildPotLeaders(potReceivedCount, potEarliestReceived, potWeek.startMs);
 
   // This week's recorded escrow contributions (rows arrive
