@@ -165,7 +165,7 @@ import fs from "node:fs";
 
 const KEY = "kindness-credits:v2";
 const BLOB_PATH = "kindness-credits-v2.json";
-const CATEGORIES = ["helped", "intro", "generous", "fixed", "gear", "knowledge", "fed", "day"];
+const CATEGORIES = ["helped", "intro", "generous", "fixed", "gear", "knowledge", "leap", "fed", "day"];
 const WEEK_MS = 7 * 24 * 3600 * 1000;
 // The UTC instant of 00:00 today in POT_TIME_ZONE (Asia/Almaty) —
 // the day boundary for the per-pair daily thank-you limit, derived
@@ -428,8 +428,15 @@ function blobStoreId(token) {
 }
 
 async function blobRead(token) {
+  // Cache-buster: the private blob read can serve a stale copy of
+  // the doc for a while after an overwrite, which made mutateDoc's
+  // confirm-by-reread fail on writes that had actually landed
+  // (Dec 27, 2026 — a confirmed tip reported as unrecordable). A
+  // unique query string on every read keeps each read from being
+  // served a cached copy; cache: "no-store" stays as well.
+  const bust = "?t=" + Date.now() + "-" + Math.random().toString(36).slice(2);
   const r = await fetch(
-    "https://" + blobStoreId(token) + ".private.blob.vercel-storage.com/" + BLOB_PATH,
+    "https://" + blobStoreId(token) + ".private.blob.vercel-storage.com/" + BLOB_PATH + bust,
     {
       headers: { Authorization: "Bearer " + token },
       cache: "no-store"
@@ -536,8 +543,8 @@ export async function saveDoc(doc) {
 // optional third argument swaps the store (the write-safety test
 // harness drives it with a fake store whose reads can be forced
 // stale); production callers omit it.
-const MUTATE_MAX_ATTEMPTS = 5;
-const MUTATE_VERIFY_DELAYS_MS = [150, 300, 600, 1200, 2000];
+const MUTATE_MAX_ATTEMPTS = 8;
+const MUTATE_VERIFY_DELAYS_MS = [200, 400, 800, 1500, 3000, 5000, 8000, 12000];
 const MUTATE_UNCONFIRMED_MESSAGE =
   "That save couldn't be confirmed on the shared board — it may still land, so check the board before trying again.";
 
@@ -1098,6 +1105,8 @@ function buildBoard(doc) {
       recipientDisplayName: row.recipientDisplayName,
       recipientPfpUrl: row.recipientPfpUrl,
       category: row.category,
+      categories:
+        Array.isArray(row.categories) && row.categories.length > 0 ? row.categories : null,
       note: row.note,
       txHash: row.txHash,
       tipToken: row.tipToken,
@@ -1171,6 +1180,7 @@ const CATEGORY_LABELS = {
   fixed: "Fixed it",
   gear: "Lent gear",
   knowledge: "Shared knowledge",
+  leap: "Quantum leap",
   fed: "Fed me",
   day: "Made my day",
   // Retired categories: no longer accepted for new credits, but their
@@ -1182,15 +1192,18 @@ const CATEGORY_LABELS = {
   pot: "Pot contribution"
 };
 
-// The notification body names the giver and the category, with the
+// The notification body names the giver and the reason(s), with the
 // note appended only when there is one — e.g.
 // "@bhammond thanked you · Generous — 'Brought me dark chocolate from
-// Georgia'". The spec caps the body at 128 characters.
-function notificationBody(giver, category, note) {
+// Georgia'". A credit can carry several reasons (multi-select); all
+// of their labels are listed, joined with " · ". The spec caps the
+// body at 128 characters.
+function notificationBody(giver, categories, note) {
   const giverLabel = giver.username
     ? "@" + giver.username
     : giver.displayName || "Someone";
-  const label = CATEGORY_LABELS[category] || "Kindness";
+  const list = Array.isArray(categories) ? categories : [categories];
+  const label = list.map((c) => CATEGORY_LABELS[c] || "Kindness").join(" · ");
   let body = giverLabel + " thanked you · " + label;
   const trimmed = typeof note === "string" ? note.trim() : "";
   if (trimmed) body += " — '" + trimmed + "'";
@@ -1292,7 +1305,7 @@ export async function sendCreditNotification(doc, args) {
         body: JSON.stringify({
           notificationId: "kindness-credit-" + args.creditId,
           title: NOTIFICATION_TITLE,
-          body: notificationBody(args.giver, args.category, args.note),
+          body: notificationBody(args.giver, args.categories, args.note),
           targetUrl: APP_HOME_URL,
           tokens: [stored.token]
         })
@@ -1332,15 +1345,31 @@ async function getRecipientWallets(args) {
 
 async function giveCredit(args) {
   // Request validation (mirrors the artifact's zod schema):
-  // recipientFid positive int; category one of CATEGORIES; note
-  // trimmed, max 120; idempotencyKey trimmed, 8–64 chars.
+  // recipientFid positive int; reasons from `categories` (an array
+  // of 1+ ids from CATEGORIES — the multi-select form) or the
+  // legacy single `category`; note trimmed, max 120;
+  // idempotencyKey trimmed, 8–64 chars.
   const recipientFid = args.recipientFid;
   if (!Number.isInteger(recipientFid) || recipientFid <= 0) {
     throw new Error("Pick someone from the search results.");
   }
-  if (!CATEGORIES.includes(args.category)) {
+  let pickedCategories = null;
+  if (args.categories !== undefined && args.categories !== null) {
+    if (
+      !Array.isArray(args.categories) ||
+      args.categories.length === 0 ||
+      args.categories.length > CATEGORIES.length ||
+      args.categories.some((c) => !CATEGORIES.includes(c))
+    ) {
+      throw new Error("Pick what they did.");
+    }
+    pickedCategories = [...new Set(args.categories)];
+  } else if (CATEGORIES.includes(args.category)) {
+    pickedCategories = [args.category];
+  } else {
     throw new Error("Pick what they did.");
   }
+  const primaryCategory = pickedCategories[0];
   const note = typeof args.note === "string" ? args.note.trim().slice(0, 120) : "";
   const idempotencyKey =
     typeof args.idempotencyKey === "string" ? args.idempotencyKey.trim() : "";
@@ -1402,7 +1431,7 @@ async function giveCredit(args) {
       const duplicate = mine.find(
         (row) =>
           row.recipientFid === recipientFid &&
-          row.category === args.category &&
+          row.category === primaryCategory &&
           now - row.createdAt < DUPLICATE_WINDOW_MS
       );
       if (duplicate) {
@@ -1423,7 +1452,8 @@ async function giveCredit(args) {
         recipientUsername: recipient.username,
         recipientDisplayName: recipient.displayName,
         recipientPfpUrl: recipient.pfpUrl,
-        category: args.category,
+        category: primaryCategory,
+        categories: pickedCategories,
         note,
         txHash: null,
         tipToken: null,
@@ -1447,7 +1477,7 @@ async function giveCredit(args) {
     creditId: row.id,
     recipientFid: row.recipientFid,
     giver: { username: caller.username, displayName: caller.displayName },
-    category: args.category,
+    categories: pickedCategories,
     note
   });
   return { creditId: row.id, duplicate: false };
@@ -1538,18 +1568,23 @@ async function recordTip(args) {
 }
 
 // ---------- verified tip backfill ----------
-// Two tips the owner sent on Base on Dec 14, 2026 that confirmed
-// on-chain but were never recorded: the recordTip call after the
-// wallet confirmation never landed, and the app's pending-record
+// Tips that confirmed on-chain but were never recorded: the first
+// two are the owner's Dec 14, 2026 tips, whose recordTip call after
+// the wallet confirmation never landed (the app's pending-record
 // recovery state at the time lived only in component state, so
-// closing the app lost it. The transfers are verified on-chain
-// (hashes below, supplied by the owner with the bug report), so the
-// rows are backfilled here — once. Keyed by transaction hash under
-// the same one-tip-per-hash rule as recordTip, so re-running is a
-// no-op. Rows are built exactly like recordTip rows (profiles
-// resolved server-side from the fids, category "tip", score effect
-// from the board computation: +50 received / +20 given), with
-// createdAt set to each transfer's real on-chain time.
+// closing the app lost them); the third is @nikkiwordsmith's
+// Dec 27, 2026 tip to @mehdi-benembarek, whose recordTip hit the
+// stale-read confirmation failure this build's widened write-safety
+// schedule fixes. Each entry carries its OWN giver — profiles are
+// resolved per entry from that entry's giverFid. The transfers are
+// verified on-chain (hashes below, supplied by the owner with the
+// bug reports), so the rows are backfilled here — once. Keyed by
+// transaction hash under the same one-tip-per-hash rule as
+// recordTip, so re-running is a no-op. Rows are built exactly like
+// recordTip rows (profiles resolved server-side from the fids,
+// category "tip", score effect from the board computation: +50
+// received / +20 given), with createdAt set to each transfer's
+// real on-chain time.
 const VERIFIED_TIP_BACKFILL = [
   {
     giverFid: 3354673,
@@ -1572,23 +1607,41 @@ const VERIFIED_TIP_BACKFILL = [
     toAddress: "0xB5C4fcB47E4243923a5B87548757F5DaF1e7211C",
     txHash: "0x479335b2f717ea6c10d2c0d174bed2a7e38315e9264ff12eaa88a229d09ae610",
     createdAt: "2026-12-14T12:12:00.000Z"
+  },
+  {
+    giverFid: 1143161,
+    giverUsernameFallback: "nikkiwordsmith",
+    recipientFid: 509587,
+    recipientUsernameFallback: "mehdi-benembarek",
+    token: "USDC",
+    amount: "0.25",
+    toAddress: "0x001c213fc52654c2a3dc3ad4f7ac5233f2a31df7",
+    txHash: "0xd2ad33f3c13998c322cfae96dc4e2a8066e76d948278d3cbc0b091944b785a2d",
+    createdAt: "2026-12-27T10:53:57.000Z"
   }
 ];
 
 async function backfillVerifiedTips() {
-  const first = VERIFIED_TIP_BACKFILL[0];
-  const giverProfile = await resolveProfile(first.giverFid);
-  const giver = {
-    fid: first.giverFid,
-    username: giverProfile && giverProfile.username ? giverProfile.username : first.giverUsernameFallback,
-    displayName: giverProfile ? giverProfile.displayName : null,
-    pfpUrl: giverProfile ? giverProfile.pfpUrl : null
-  };
-  // Recipient profiles are resolved once and reused across
-  // mutateDoc attempts.
+  // Giver profiles are resolved per entry (entries do not all
+  // share one giver) and cached by fid; recipient profiles
+  // likewise. Both are resolved once and reused across mutateDoc
+  // attempts.
+  const giverProfiles = new Map();
+  async function giverFor(entry) {
+    if (!giverProfiles.has(entry.giverFid)) {
+      giverProfiles.set(entry.giverFid, await resolveProfile(entry.giverFid));
+    }
+    const profile = giverProfiles.get(entry.giverFid);
+    return {
+      fid: entry.giverFid,
+      username: profile && profile.username ? profile.username : entry.giverUsernameFallback,
+      displayName: profile ? profile.displayName : null,
+      pfpUrl: profile ? profile.pfpUrl : null
+    };
+  }
   const recipientProfiles = new Map();
   // Through mutateDoc: the backfill counts as done only once a
-  // fresh read shows BOTH tip hashes on the board.
+  // fresh read shows EVERY entry's tip hash on the board.
   const outcome = await mutateDoc(
     (doc) =>
       VERIFIED_TIP_BACKFILL.every((entry) =>
@@ -1612,6 +1665,7 @@ async function backfillVerifiedTips() {
           recipientProfiles.set(entry.recipientFid, await resolveProfile(entry.recipientFid));
         }
         const recipientProfile = recipientProfiles.get(entry.recipientFid);
+        const giver = await giverFor(entry);
         const row = {
           id: ++doc.seq,
           kind: "tip",
