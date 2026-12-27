@@ -71,6 +71,12 @@ export const credits = sqliteTable(
     recipientDisplayName: text("recipient_display_name"),
     recipientPfpUrl: text("recipient_pfp_url"),
     category: text("category").notNull(),
+    // Multi-reason credits (Dec 27, 2026): the full list of reason
+    // category ids the giver picked, as a JSON array string. Null on
+    // every row stored before multi-select existed (and on tip / pot
+    // rows); `category` always holds the first picked reason so older
+    // readers keep working.
+    categories: text("categories"),
     note: text("note").notNull().default(""),
     txHash: text("tx_hash"),
     tipToken: text("tip_token"),

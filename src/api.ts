@@ -25,6 +25,10 @@ export interface Credit {
   recipientDisplayName: string | null;
   recipientPfpUrl: string | null;
   category: string;
+  // All reasons picked for a multi-reason credit; null on rows
+  // stored before multi-select existed (their `category` is the
+  // whole story).
+  categories: string[] | null;
   note: string;
   txHash: string | null;
   tipToken: string | null;
@@ -203,7 +207,8 @@ export const api = {
   giveCredit: (args: {
     auth: { token: string };
     recipientFid: number;
-    category: string;
+    category?: string;
+    categories?: string[];
     note: string;
     idempotencyKey: string;
   }) => call<WriteResult>("giveCredit", args),
@@ -215,9 +220,10 @@ export const api = {
     amount: string;
     toAddress: string;
   }) => call<WriteResult>("recordTip", args),
-  // One-off verified backfill of the two Dec 14, 2026 tips whose
-  // recordTip never landed; the tip data is fixed server-side and
-  // the call is idempotent (keyed by tx hash).
+  // One-off verified backfill of the confirmed tips whose
+  // recordTip never landed (two from Dec 14, 2026, one from
+  // Dec 27, 2026); the tip data is fixed server-side and the call
+  // is idempotent (keyed by tx hash).
   backfillVerifiedTips: (_args: Record<string, never>) =>
     call<BackfillResult>("backfillVerifiedTips", {}),
   // Records one confirmed on-chain contribution to the KindnessPot

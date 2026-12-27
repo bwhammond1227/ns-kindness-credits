@@ -1,1 +1,1 @@
-{"cleanUrls":true,"headers":[{"headers":[{"key":"Content-Type","value":"application/json"},{"key":"Cache-Control","value":"public, max-age=300"}],"source":"/.well-known/farcaster.json"}]}
+{"cleanUrls":true,"functions":{"api/actions.js":{"maxDuration":60},"api/webhook.js":{"maxDuration":60}},"headers":[{"headers":[{"key":"Content-Type","value":"application/json"},{"key":"Cache-Control","value":"public, max-age=300"}],"source":"/.well-known/farcaster.json"}]}
