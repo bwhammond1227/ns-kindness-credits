@@ -10,7 +10,8 @@ import fs from "node:fs";
 //
 //   POST /api/actions { action: "getBoard" | "searchUsers" |
 //                       "getRecipientWallets" | "giveCredit" |
-//                       "recordTip" | "backfillVerifiedTips" |
+//                       "suggestCategory" | "recordTip" |
+//                       "backfillVerifiedTips" |
 //                       "recordPotContribution" | "markPotFinalized" |
 //                       "setPotContractAddress",
 //                       args: {...} }
@@ -162,10 +163,21 @@ import fs from "node:fs";
 // an idempotency key or a tip tx hash (keeping the earliest), so
 // a rare double-apply during a repair can never double-count in
 // the feed, standings, or pot.
+//
+// Category suggestions (Dec 27, 2026): members propose new reason
+// categories from the Give tab via suggestCategory (Quick Auth
+// required, like every write; text trimmed to 2–60 chars; an
+// identical repeat from the same fid within 24 hours is
+// rejected). Suggestions live in doc.categorySuggestions with the
+// suggester's server-resolved identity snapshot, written through
+// mutateDoc like every other board write. They are not credits
+// and never score. getBoard returns them ONLY to the app owner
+// (fid 3354673, proven by a verified Quick Auth token on the
+// read); no other caller ever receives the list.
 
 const KEY = "kindness-credits:v2";
 const BLOB_PATH = "kindness-credits-v2.json";
-const CATEGORIES = ["helped", "intro", "generous", "fixed", "gear", "knowledge", "leap", "fed", "day"];
+const CATEGORIES = ["helped", "intro", "generous", "fixed", "gear", "knowledge", "fed", "day"];
 const WEEK_MS = 7 * 24 * 3600 * 1000;
 // The UTC instant of 00:00 today in POT_TIME_ZONE (Asia/Almaty) —
 // the day boundary for the per-pair daily thank-you limit, derived
@@ -382,7 +394,8 @@ function seed() {
     potFinalizations: [],
     potContractAddress: null,
     potContractTxHash: null,
-    potChainSyncLastBlock: null
+    potChainSyncLastBlock: null,
+    categorySuggestions: []
   };
 }
 
@@ -399,6 +412,7 @@ function normalizeDoc(doc) {
   if (typeof doc.potContractAddress !== "string") doc.potContractAddress = null;
   if (typeof doc.potContractTxHash !== "string") doc.potContractTxHash = null;
   if (typeof doc.potChainSyncLastBlock !== "number") doc.potChainSyncLastBlock = null;
+  if (!Array.isArray(doc.categorySuggestions)) doc.categorySuggestions = [];
   return doc;
 }
 
@@ -872,11 +886,29 @@ function formatTipUnits(units) {
   return whole.toString() + "." + fracStr;
 }
 
-function buildBoard(doc) {
+function buildBoard(doc, viewerFid) {
   // Dedupe first (see dedupeCreditRows): every count below — feed,
   // standings, scores, pot, Kindness paid — is computed from the
   // deduped rows, so a double-stored write counts exactly once.
   const rows = dedupeCreditRows(doc.credits).sort((a, b) => b.createdAt - a.createdAt);
+  // Category suggestions are OWNER-ONLY: the field is included
+  // only when the caller proved (verified Quick Auth token) they
+  // are the app owner (fid 3354673). Everyone else's board never
+  // carries the list. Newest first.
+  const categorySuggestions =
+    viewerFid === POT_OWNER_FID
+      ? (doc.categorySuggestions || [])
+          .slice()
+          .sort((a, b) => b.createdAt - a.createdAt)
+          .map((s) => ({
+            id: s.id,
+            fid: s.fid,
+            username: s.username !== undefined ? s.username : null,
+            displayName: s.displayName !== undefined ? s.displayName : null,
+            text: s.text,
+            createdAt: new Date(s.createdAt).toISOString()
+          }))
+      : undefined;
   const now = Date.now();
   const weekStart = now - WEEK_MS;
   // The pot's calendar week (Mon 00:00 – Sun 23:59, Asia/Almaty),
@@ -1092,6 +1124,7 @@ function buildBoard(doc) {
   // contribution rows — a contribution is not a credit.
   const feedRows = rows.filter((row) => row.kind !== "pot");
   return {
+    categorySuggestions,
     credits: feedRows.slice(0, 60).map((row) => ({
       id: row.id,
       kind: row.kind,
@@ -1180,7 +1213,6 @@ const CATEGORY_LABELS = {
   fixed: "Fixed it",
   gear: "Lent gear",
   knowledge: "Shared knowledge",
-  leap: "Quantum leap",
   fed: "Fed me",
   day: "Made my day",
   // Retired categories: no longer accepted for new credits, but their
@@ -1481,6 +1513,61 @@ async function giveCredit(args) {
     note
   });
   return { creditId: row.id, duplicate: false };
+}
+
+// Suggests a new reason category for the give form (Dec 27, 2026).
+// Quick Auth required, exactly like giveCredit: the suggester's
+// identity comes only from the verified token. Text is trimmed and
+// must be 2–60 characters; an identical suggestion from the same
+// member within 24 hours is rejected (a member may suggest more
+// than one different reason). The write goes through mutateDoc
+// like every other board write — success returns only after the
+// suggestion is confirmed present in a fresh read. Suggestions
+// live in doc.categorySuggestions and are returned by getBoard
+// ONLY to the app owner (see buildBoard).
+async function suggestCategory(args) {
+  const text = typeof args.text === "string" ? args.text.trim() : "";
+  if (text.length < 2) {
+    throw new Error("That suggestion is too short — give it a few more characters.");
+  }
+  if (text.length > 60) {
+    throw new Error("Keep the suggestion to 60 characters or fewer.");
+  }
+  const caller = await resolveCaller(args.auth);
+  const suggestion = {
+    id: crypto.randomUUID(),
+    fid: caller.fid,
+    username: caller.username,
+    displayName: caller.displayName,
+    text,
+    createdAt: Date.now()
+  };
+  const outcome = await mutateDoc(
+    (doc) => (doc.categorySuggestions || []).find((s) => s.id === suggestion.id) || null,
+    (doc) => {
+      const now = Date.now();
+      const repeat = (doc.categorySuggestions || []).some(
+        (s) =>
+          s.fid === caller.fid &&
+          String(s.text).trim().toLowerCase() === text.toLowerCase() &&
+          now - s.createdAt < 24 * 3600 * 1000
+      );
+      if (repeat) {
+        throw new Error("You've already suggested that one — thanks, it's noted.");
+      }
+      doc.categorySuggestions.push(suggestion);
+      return suggestion;
+    }
+  );
+  const stored = outcome.present;
+  return {
+    id: stored.id,
+    fid: stored.fid,
+    username: stored.username !== undefined ? stored.username : null,
+    displayName: stored.displayName !== undefined ? stored.displayName : null,
+    text: stored.text,
+    createdAt: new Date(stored.createdAt).toISOString()
+  };
 }
 
 async function recordTip(args) {
@@ -2437,7 +2524,17 @@ export default async (req, res) => {
       // contribution whose recordPotContribution call never
       // landed, so this response already includes it.
       await syncPotContributionsFromChain(doc);
-      return res.status(200).json(buildBoard(doc));
+      // Category suggestions ride along ONLY for the verified
+      // owner: an optional Quick Auth token on the read is
+      // verified (a bad or missing token is not an error — the
+      // board is public — it just means no suggestions).
+      let viewerFid = null;
+      const boardToken =
+        args.auth && typeof args.auth.token === "string" ? args.auth.token.trim() : "";
+      if (boardToken) {
+        viewerFid = await verifyQuickAuthToken(boardToken);
+      }
+      return res.status(200).json(buildBoard(doc, viewerFid));
     }
     if (action === "searchUsers") {
       const query = typeof args.query === "string" ? args.query.trim() : "";
@@ -2452,6 +2549,9 @@ export default async (req, res) => {
     }
     if (action === "giveCredit") {
       return res.status(200).json(await giveCredit(args));
+    }
+    if (action === "suggestCategory") {
+      return res.status(200).json(await suggestCategory(args));
     }
     if (action === "recordTip") {
       return res.status(200).json(await recordTip(args));
