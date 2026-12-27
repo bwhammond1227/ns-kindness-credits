@@ -158,12 +158,23 @@
 //   tip tx hash (earliest kept) as a read-side safety net, so a
 //   rare double-apply during a repair can never double-count in
 //   the feed, standings, or pot.
+//
+// Category suggestions (Dec 27, 2026):
+// - Members propose new reason categories from the Give tab via
+//   `suggestCategory` (Quick Auth required, like every write;
+//   text trimmed to 2–60 chars; an identical repeat from the same
+//   fid within 24 hours is rejected). Suggestions live in the
+//   `category_suggestions` table with the suggester's server-
+//   resolved identity snapshot. They are not credits and never
+//   score. `getBoard` returns them ONLY to the app owner (fid
+//   3354673, proven by a verified Quick Auth token on the read);
+//   no other caller ever receives the list.
 
 import { defineAction, z, type ActionsModule, type Ctx } from "@hatch/space-sdk";
 import { desc, eq } from "drizzle-orm";
 import * as schema from "./schema";
 
-const CATEGORIES = ["helped", "intro", "generous", "fixed", "gear", "knowledge", "leap", "fed", "day"] as const;
+const CATEGORIES = ["helped", "intro", "generous", "fixed", "gear", "knowledge", "fed", "day"] as const;
 const WEEK_MS = 7 * 24 * 3600 * 1000;
 // The Weekly Kindness Pot runs on a true calendar week in Astana:
 // Monday 00:00 through Sunday 23:59, Asia/Almaty. ("Most Thanked this
@@ -1183,8 +1194,25 @@ const potLeaderShape = z.object({
   earliestReceivedAt: z.string(),
 });
 
+// One member-suggested reason category (see suggestCategory). The
+// suggester's identity is a server-resolved snapshot from their
+// verified Quick Auth token, like a credit's giver columns.
+const categorySuggestionShape = z.object({
+  id: z.string(),
+  fid: z.number(),
+  username: z.string().nullable(),
+  displayName: z.string().nullable(),
+  text: z.string(),
+  createdAt: z.string(),
+});
+
 const boardResponse = z.object({
   credits: z.array(creditShape),
+  // Member-suggested reason categories, newest first. OWNER-ONLY:
+  // getBoard includes this field only when the caller's verified
+  // Quick Auth token belongs to the app owner (fid 3354673); every
+  // other caller — signed in or not — never receives the list.
+  categorySuggestions: z.array(categorySuggestionShape).optional(),
   standings: z.array(personShape),
   mostThankedThisWeek: z.array(
     z.object({
@@ -1717,7 +1745,6 @@ const CATEGORY_LABELS: Record<string, string> = {
   fixed: "Fixed it",
   gear: "Lent gear",
   knowledge: "Shared knowledge",
-  leap: "Quantum leap",
   fed: "Fed me",
   day: "Made my day",
   // Retired categories: no longer accepted for new credits, but their
@@ -1867,11 +1894,21 @@ async function applyWebhookEvent(
 export const Actions = {
   getBoard: defineAction({
     description:
-      "Returns the shared NS Kindness Credits board: the newest credits for the public feed, the Social Credit Standings computed from every credit ever given, the most-thanked members of the last 7 days, the community 'kindness paid' totals — the real ETH and USDC tipped through the app, summed per asset from the recorded tip rows (never converted between assets), plus each person's own tipped totals in the standings, and the Weekly Kindness Pot leaders — the top 3 by credits received in the current calendar week (Monday 00:00 through Sunday 23:59, Asia/Almaty; tips received count the same as regular credits), ties broken by earliest received in that week, with the week's start/end instants and date-range label, plus the pot total and 50/30/20 prizes derived from WEEKLY_KINDNESS_POT_USDC. The pot competition starts at WEEKLY_KINDNESS_POT_START_MS (Monday, Dec 21, 2026, 00:00 Asia/Almaty): before that instant hasStarted is false and leaders is empty (credits before the start never count, including the Dec 14–20 week), and from that instant onward the calendar-week logic applies as described. The pot payload also carries the escrow fields: weekId (the current week's Monday 00:00 Asia/Almaty in unix seconds — the KindnessPot contract's weekId), escrowStartsAt (the escrow gate, Monday Dec 21, 2026 00:00 Asia/Almaty), contributions (this week's recorded on-chain pot contributions — kind 'pot' rows, which are excluded from the feed, standings, scores, and Kindness paid; before the board is computed, the list is reconciled against the KindnessPot contract's Contributed events from a stored block watermark, so a contribution whose record call never landed still appears), and lastWeek (the previous calendar week once it was an escrow week: its top 3 by the same ranking plus its finalization record when the owner has finalized it on-chain, otherwise null), plus contractAddress (the KindnessPot escrow contract's address once the owner has deployed it and setPotContractAddress has verified and stored it, otherwise null). Starts empty — there is no sample data.",
-    request: z.object({}),
+      "Returns the shared NS Kindness Credits board: the newest credits for the public feed, the Social Credit Standings computed from every credit ever given, the most-thanked members of the last 7 days, the community 'kindness paid' totals — the real ETH and USDC tipped through the app, summed per asset from the recorded tip rows (never converted between assets), plus each person's own tipped totals in the standings, and the Weekly Kindness Pot leaders — the top 3 by credits received in the current calendar week (Monday 00:00 through Sunday 23:59, Asia/Almaty; tips received count the same as regular credits), ties broken by earliest received in that week, with the week's start/end instants and date-range label, plus the pot total and 50/30/20 prizes derived from WEEKLY_KINDNESS_POT_USDC. The pot competition starts at WEEKLY_KINDNESS_POT_START_MS (Monday, Dec 21, 2026, 00:00 Asia/Almaty): before that instant hasStarted is false and leaders is empty (credits before the start never count, including the Dec 14–20 week), and from that instant onward the calendar-week logic applies as described. The pot payload also carries the escrow fields: weekId (the current week's Monday 00:00 Asia/Almaty in unix seconds — the KindnessPot contract's weekId), escrowStartsAt (the escrow gate, Monday Dec 21, 2026 00:00 Asia/Almaty), contributions (this week's recorded on-chain pot contributions — kind 'pot' rows, which are excluded from the feed, standings, scores, and Kindness paid; before the board is computed, the list is reconciled against the KindnessPot contract's Contributed events from a stored block watermark, so a contribution whose record call never landed still appears), and lastWeek (the previous calendar week once it was an escrow week: its top 3 by the same ranking plus its finalization record when the owner has finalized it on-chain, otherwise null), plus contractAddress (the KindnessPot escrow contract's address once the owner has deployed it and setPotContractAddress has verified and stored it, otherwise null). When the call carries a Quick Auth token that verifies as the app owner (fid 3354673), the response also includes categorySuggestions — the member-suggested reason categories, newest first; no other caller ever receives that list. Starts empty — there is no sample data.",
+    request: z.object({ auth: authShape.optional() }),
     response: boardResponse,
-    async handler(ctx): Promise<z.infer<typeof boardResponse>> {
+    async handler(ctx, args): Promise<z.infer<typeof boardResponse>> {
       const db = ctx.db<typeof schema>();
+      // Owner-only extra: category suggestions are included only
+      // when the caller proves they are the app owner with a
+      // verified Quick Auth token. A missing or unverifiable token
+      // is NOT an error here — the board is public — it just means
+      // the suggestions list stays out of the response.
+      let viewerIsOwner = false;
+      if (args.auth) {
+        const viewerFid = await verifyQuickAuthToken(args.auth.token);
+        viewerIsOwner = viewerFid === POT_OWNER_FID;
+      }
       let rows = await db.select().from(schema.credits).orderBy(desc(schema.credits.createdAt));
       const potContractAddress = await readPotContractAddress(db);
       // Reconcile the pot contributor list from the chain (see
@@ -2137,7 +2174,25 @@ export const Actions = {
       // The public feed and the credit total never include pot
       // contribution rows — a contribution is not a credit.
       const feedRows = rows.filter((row) => row.kind !== "pot");
+      // Category suggestions: read only for the verified owner;
+      // for everyone else the field stays out of the response.
+      let categorySuggestions: z.infer<typeof categorySuggestionShape>[] | undefined;
+      if (viewerIsOwner) {
+        const suggestionRows = await db
+          .select()
+          .from(schema.categorySuggestions)
+          .orderBy(desc(schema.categorySuggestions.createdAt));
+        categorySuggestions = suggestionRows.map((row) => ({
+          id: row.id,
+          fid: row.fid,
+          username: row.username,
+          displayName: row.displayName,
+          text: row.text,
+          createdAt: row.createdAt.toISOString(),
+        }));
+      }
       return {
+        categorySuggestions,
         credits: feedRows.slice(0, 60).map((row) => ({
           id: row.id,
           kind: row.kind,
@@ -2362,6 +2417,94 @@ export const Actions = {
         note: args.note,
       });
       return { creditId: row.id, duplicate: false };
+    },
+  }),
+
+  suggestCategory: defineAction({
+    description:
+      "Suggests a new reason category for the give form. The suggester's identity comes only from their server-verified Quick Auth token (audience pinned to ns-kindness-credits.vercel.app), exactly like giveCredit. The text is trimmed and must be 2–60 characters; a member may suggest more than one reason, but an identical suggestion from the same member within 24 hours is rejected. Suggestions are stored for the app owner to review — getBoard returns them only to the owner (fid 3354673). Returns the stored suggestion.",
+    request: z.object({
+      auth: authShape,
+      text: z.string().trim().min(2, "That suggestion is too short — give it a few more characters.").max(60, "Keep the suggestion to 60 characters or fewer."),
+    }),
+    response: categorySuggestionShape,
+    async handler(ctx, args): Promise<z.infer<typeof categorySuggestionShape>> {
+      const caller = await resolveCaller(args.auth);
+      const db = ctx.db<typeof schema>();
+      const text = args.text.trim();
+      const now = Date.now();
+      // Identical repeat from the same member within 24 hours is
+      // rejected (compared case-insensitively on the trimmed text);
+      // different suggestions from the same member are welcome.
+      const existing = await db.select().from(schema.categorySuggestions);
+      const repeat = existing.some(
+        (row) =>
+          row.fid === caller.fid &&
+          row.text.trim().toLowerCase() === text.toLowerCase() &&
+          now - row.createdAt.getTime() < 24 * 3600 * 1000,
+      );
+      if (repeat) {
+        throw new Error("You've already suggested that one — thanks, it's noted.");
+      }
+      const suggestion = {
+        id:
+          typeof crypto !== "undefined" && "randomUUID" in crypto
+            ? crypto.randomUUID()
+            : `sug-${now}-${Math.floor(Math.random() * 1e9)}`,
+        fid: caller.fid,
+        username: caller.username,
+        displayName: caller.displayName,
+        text,
+        createdAt: new Date(now),
+      };
+      // Confirm-before-success, the same discipline as the credit
+      // writes (see insertCreditConfirmed): the insert counts only
+      // once a fresh read shows the suggestion stored, with bounded
+      // retries, and an honest throw when it can't be confirmed.
+      let confirmed: typeof suggestion | null = null;
+      for (let attempt = 0; attempt < MUTATE_MAX_ATTEMPTS && !confirmed; attempt += 1) {
+        const rowsNow = await db.select().from(schema.categorySuggestions);
+        const present = rowsNow.find((row) => row.id === suggestion.id);
+        if (present) {
+          confirmed = {
+            id: present.id,
+            fid: present.fid,
+            username: present.username,
+            displayName: present.displayName,
+            text: present.text,
+            createdAt: present.createdAt,
+          };
+          break;
+        }
+        try {
+          await db.insert(schema.categorySuggestions).values(suggestion);
+        } catch (err) {
+          if (!isUniqueViolation(err)) throw err;
+        }
+        await mutateSleep(mutateVerifyDelayMs(attempt));
+        const fresh = await db.select().from(schema.categorySuggestions);
+        const found = fresh.find((row) => row.id === suggestion.id);
+        if (found) {
+          confirmed = {
+            id: found.id,
+            fid: found.fid,
+            username: found.username,
+            displayName: found.displayName,
+            text: found.text,
+            createdAt: found.createdAt,
+          };
+        }
+      }
+      if (!confirmed) throw new Error(MUTATE_UNCONFIRMED_MESSAGE);
+      ctx.invalidateQueries();
+      return {
+        id: confirmed.id,
+        fid: confirmed.fid,
+        username: confirmed.username,
+        displayName: confirmed.displayName,
+        text: confirmed.text,
+        createdAt: confirmed.createdAt.toISOString(),
+      };
     },
   }),
 
