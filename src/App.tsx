@@ -43,6 +43,7 @@ Gift,
 Handshake,
 Heart,
 Repeat,
+Rocket,
 Rss,
 Search,
 Sun,
@@ -86,7 +87,7 @@ type WeeklyStanding = {
   earliestMs: number;
 };
 type SearchUser = Awaited<ReturnType<typeof api.searchUsers>>["users"][number];
-type CategoryId = "helped" | "intro" | "generous" | "fixed" | "gear" | "knowledge" | "fed" | "day";
+type CategoryId = "helped" | "intro" | "generous" | "fixed" | "gear" | "knowledge" | "leap" | "fed" | "day";
 type AuthPayload = { token: string };
 
 const CATEGORIES: { id: CategoryId; label: string; cast: string; Icon: typeof Handshake }[] = [
@@ -96,6 +97,7 @@ const CATEGORIES: { id: CategoryId; label: string; cast: string; Icon: typeof Ha
   { id: "fixed", label: "Fixed it", cast: "for fixing it", Icon: Wrench },
   { id: "gear", label: "Lent gear", cast: "for lending me gear", Icon: Backpack },
   { id: "knowledge", label: "Shared knowledge", cast: "for sharing what you know", Icon: BookOpen },
+  { id: "leap", label: "Quantum leap", cast: "for a quantum leap", Icon: Rocket },
   { id: "fed", label: "Fed me", cast: "for feeding me", Icon: UtensilsCrossed },
   { id: "day", label: "Made my day", cast: "for making my day", Icon: Sun },
 ];
@@ -109,6 +111,44 @@ const LEGACY_CATEGORIES: { id: string; label: string; Icon: typeof Handshake }[]
 function categoryMeta(id: string): { label: string; Icon: typeof Handshake } {
   if (id === "tip") return TIP_CATEGORY;
   return CATEGORIES.find((c) => c.id === id) ?? LEGACY_CATEGORIES.find((c) => c.id === id) ?? CATEGORIES[0]!;
+}
+
+// The reasons on a stored credit: the multi-select list when the row
+// carries one, otherwise its single category — rows stored before
+// multi-select render exactly as they always did.
+function creditCategories(credit: Credit): string[] {
+  return credit.categories && credit.categories.length > 0
+    ? credit.categories
+    : [credit.category];
+}
+function creditCategoryLabel(credit: Credit): string {
+  return creditCategories(credit)
+    .map((id) => categoryMeta(id).label)
+    .join(" · ");
+}
+
+// When the shared board can't confirm a save (the server's
+// "couldn't be confirmed" error), the write may still land — and
+// the idempotency key / tx hash makes retrying the IDENTICAL call
+// safe: the server returns the already-stored write instead of
+// double-counting it. Retry a few times, a few seconds apart,
+// before the error is shown; a success on any retry is just a
+// normal success. The pending-tip record stays in localStorage
+// until the board confirms the tip, so nothing is lost either way.
+const UNCONFIRMED_SAVE_RETRIES = 3;
+const UNCONFIRMED_SAVE_DELAY_MS = 5000;
+async function withUnconfirmedRetry<T>(call: () => Promise<T>): Promise<T> {
+  for (let attempt = 0; ; attempt += 1) {
+    try {
+      return await call();
+    } catch (error) {
+      const unconfirmed =
+        error instanceof Error &&
+        error.message.includes("couldn't be confirmed on the shared board");
+      if (!unconfirmed || attempt >= UNCONFIRMED_SAVE_RETRIES) throw error;
+      await new Promise((resolve) => setTimeout(resolve, UNCONFIRMED_SAVE_DELAY_MS));
+    }
+  }
 }
 
 // Rank tiers, unchanged from v1.
@@ -731,7 +771,19 @@ export function App() {
   const [whoQuery, setWhoQuery] = useState("");
   const [debouncedQuery, setDebouncedQuery] = useState("");
   const [recipient, setRecipient] = useState<SearchUser | null>(null);
-  const [pickedCat, setPickedCat] = useState<CategoryId | null>(null);
+  // Reason chips are multi-select: tapping toggles a reason on or
+  // off, and at least one must be picked before a credit can send.
+  const [pickedCats, setPickedCats] = useState<CategoryId[]>([]);
+  function toggleCat(id: CategoryId) {
+    setPickedCats((current) =>
+      current.includes(id) ? current.filter((c) => c !== id) : [...current, id],
+    );
+  }
+  // The picked reasons in chip order — the order they are stored,
+  // displayed, and read aloud in the notification.
+  const orderedPickedCats = CATEGORIES.map((c) => c.id).filter((id) =>
+    pickedCats.includes(id),
+  );
   const [note, setNote] = useState("");
   const [formError, setFormError] = useState<string | null>(null);
   const [lastGiven, setLastGiven] = useState<{
@@ -760,24 +812,26 @@ export function App() {
     mutationFn: async (vars: {
       auth: AuthPayload;
       recipientFid: number;
-      category: CategoryId;
+      categories: CategoryId[];
       note: string;
       idempotencyKey: string;
-    }) => api.giveCredit(vars),
+    }) => withUnconfirmedRetry(() => api.giveCredit(vars)),
     onError: (error) => {
       setFormError(error instanceof Error ? error.message : "That credit didn't go through — try again.");
     },
     onSuccess: (result) => {
-      if (!recipient || !pickedCat) return;
-      const cat = CATEGORIES.find((c) => c.id === pickedCat)!;
+      if (!recipient || orderedPickedCats.length === 0) return;
+      const cats = orderedPickedCats
+        .map((id) => CATEGORIES.find((c) => c.id === id))
+        .filter((c): c is (typeof CATEGORIES)[number] => !!c);
       const before = standings.find((p) => p.fid === recipient.fid)?.score ?? 1000;
       setLastGiven({
         creditId: result.creditId,
         fid: recipient.fid,
         name: personName(recipient.displayName, recipient.username, recipient.fid),
         username: recipient.username,
-        catLabel: cat.label,
-        castPhrase: cat.cast,
+        catLabel: cats.map((c) => c.label).join(" · "),
+        castPhrase: cats[0]!.cast,
         note: note.trim(),
         score: before + 50,
       });
@@ -788,7 +842,7 @@ export function App() {
       );
       setRecipient(null);
       setWhoQuery("");
-      setPickedCat(null);
+      setPickedCats([]);
       setNote("");
       setFormError(null);
       invalidate();
@@ -806,7 +860,7 @@ export function App() {
       setFormError("Nice try — you can't thank yourself. That's the one rule.");
       return;
     }
-    if (!pickedCat) {
+    if (orderedPickedCats.length === 0) {
       setFormError("Tap what they did — helped out, on time, a great intro…");
       return;
     }
@@ -822,7 +876,7 @@ export function App() {
     giveMutation.mutate({
       auth,
       recipientFid: recipient.fid,
-      category: pickedCat,
+      categories: orderedPickedCats,
       note: note.trim(),
       idempotencyKey:
         typeof crypto !== "undefined" && "randomUUID" in crypto
@@ -1056,14 +1110,16 @@ export function App() {
         );
         return;
       }
-      const result = await api.recordTip({
-        auth,
-        recipientFid: pending.recipientFid,
-        txHash: pending.txHash,
-        token: pending.token,
-        amount: pending.amount,
-        toAddress: pending.toAddress,
-      });
+      const result = await withUnconfirmedRetry(() =>
+        api.recordTip({
+          auth,
+          recipientFid: pending.recipientFid,
+          txHash: pending.txHash,
+          token: pending.token,
+          amount: pending.amount,
+          toAddress: pending.toAddress,
+        }),
+      );
       setPendingRecord(null);
       sayTip(
         <>
@@ -2816,13 +2872,13 @@ export function App() {
           </span>
           <div className="flex flex-wrap gap-1.5" role="group" aria-labelledby="catLabel">
             {CATEGORIES.map((cat) => {
-              const active = pickedCat === cat.id;
+              const active = pickedCats.includes(cat.id);
               return (
                 <button
                   key={cat.id}
                   type="button"
                   aria-pressed={active}
-                  onClick={() => setPickedCat(active ? null : cat.id)}
+                  onClick={() => toggleCat(cat.id)}
                   className="inline-flex items-center gap-1.5 rounded-full px-3 py-2 text-sm font-bold"
                   style={{
                     background: active ? "var(--accent)" : "var(--bg)",
@@ -4174,7 +4230,7 @@ export function App() {
         ) : (
           <div className="flex flex-col gap-2.5">
             {credits.map((credit) => {
-              const cat = categoryMeta(credit.category);
+              const cat = categoryMeta(creditCategories(credit)[0]!);
               const mine = isMyCredit(credit);
               const giverName = personName(credit.giverDisplayName, credit.giverUsername, credit.giverFid);
               const recipientName = personName(
@@ -4224,7 +4280,7 @@ export function App() {
                     style={{ background: "var(--surface-alt)", color: "var(--accent)" }}
                   >
                     <cat.Icon size={13} strokeWidth={2.5} />
-                    {cat.label}
+                    {creditCategoryLabel(credit)}
                     {credit.kind === "tip" && credit.tipAmount && credit.tipToken
                       ? ` · ${credit.tipAmount} ${credit.tipToken}`
                       : ""}
