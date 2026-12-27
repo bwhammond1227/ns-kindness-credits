@@ -163,7 +163,7 @@ import { defineAction, z, type ActionsModule, type Ctx } from "@hatch/space-sdk"
 import { desc, eq } from "drizzle-orm";
 import * as schema from "./schema";
 
-const CATEGORIES = ["helped", "intro", "generous", "fixed", "gear", "knowledge", "fed", "day"] as const;
+const CATEGORIES = ["helped", "intro", "generous", "fixed", "gear", "knowledge", "leap", "fed", "day"] as const;
 const WEEK_MS = 7 * 24 * 3600 * 1000;
 // The Weekly Kindness Pot runs on a true calendar week in Astana:
 // Monday 00:00 through Sunday 23:59, Asia/Almaty. ("Most Thanked this
@@ -1108,6 +1108,24 @@ function giverKey(row: CreditRow): string {
     : `legacy:${(row.giverUsername ?? "").toLowerCase()}`;
 }
 
+// The reasons stored on a credit row: the JSON list in `categories`
+// for multi-reason credits, or null for rows stored before
+// multi-select existed (their single `category` is the whole story).
+function parseStoredCategories(raw: string | null): string[] | null {
+  if (!raw) return null;
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    if (Array.isArray(parsed)) {
+      const list = parsed.filter((c): c is string => typeof c === "string");
+      if (list.length > 0) return list;
+    }
+  } catch {
+    // A malformed stored value reads as "no list" — the row's
+    // single category still renders exactly as before.
+  }
+  return null;
+}
+
 const creditShape = z.object({
   id: z.number(),
   kind: z.enum(["credit", "tip", "pot"]),
@@ -1121,6 +1139,7 @@ const creditShape = z.object({
   recipientDisplayName: z.string().nullable(),
   recipientPfpUrl: z.string().nullable(),
   category: z.string(),
+  categories: z.array(z.string()).nullable(),
   note: z.string(),
   txHash: z.string().nullable(),
   tipToken: z.string().nullable(),
@@ -1403,8 +1422,8 @@ async function searchFarcasterUsers(query: string): Promise<FarcasterProfile[]> 
 // cross-instance guard: a racing insert of the same logical write
 // surfaces as a unique-constraint error, which the retry loop
 // reads back as "already present" — the duplicate response.
-const MUTATE_MAX_ATTEMPTS = 5;
-const MUTATE_VERIFY_DELAYS_MS = [150, 300, 600, 1200, 2000];
+const MUTATE_MAX_ATTEMPTS = 8;
+const MUTATE_VERIFY_DELAYS_MS = [200, 400, 800, 1500, 3000, 5000, 8000, 12000];
 const MUTATE_UNCONFIRMED_MESSAGE =
   "That save couldn't be confirmed on the shared board — it may still land, so check the board before trying again.";
 
@@ -1498,11 +1517,15 @@ const writeResponse = z.object({ creditId: z.number(), duplicate: z.boolean() })
 
 // ---------- verified tip backfill ----------
 //
-// Two tips the owner sent on Base on Dec 14, 2026 that confirmed
-// on-chain but were never recorded: the recordTip call after the
-// wallet confirmation never landed, and the app's pending-record
+// Tips that confirmed on-chain but were never recorded: the first
+// two are the owner's Dec 14, 2026 tips, whose recordTip call after
+// the wallet confirmation never landed (the app's pending-record
 // recovery state at the time lived only in component state, so
-// closing the app lost it. The transfers are verified on-chain
+// closing the app lost them); the third is @nikkiwordsmith's
+// Dec 27, 2026 tip to @mehdi-benembarek, whose recordTip hit the
+// stale-read confirmation failure this build's widened write-safety
+// schedule fixes. Each entry carries its OWN giver — profiles are
+// resolved per entry from that entry's giverFid. The transfers are verified on-chain
 // (hashes below, supplied by the owner with the bug report), so the
 // rows are backfilled here — once. The backfill is keyed by
 // transaction hash and guarded by the same one-tip-per-hash rule as
@@ -1535,6 +1558,17 @@ const VERIFIED_TIP_BACKFILL = [
     txHash: "0x479335b2f717ea6c10d2c0d174bed2a7e38315e9264ff12eaa88a229d09ae610",
     createdAt: "2026-12-14T12:12:00.000Z",
   },
+  {
+    giverFid: 1143161,
+    giverUsernameFallback: "nikkiwordsmith",
+    recipientFid: 509587,
+    recipientUsernameFallback: "mehdi-benembarek",
+    token: "USDC",
+    amount: "0.25",
+    toAddress: "0x001c213fc52654c2a3dc3ad4f7ac5233f2a31df7",
+    txHash: "0xd2ad33f3c13998c322cfae96dc4e2a8066e76d948278d3cbc0b091944b785a2d",
+    createdAt: "2026-12-27T10:53:57.000Z",
+  },
 ] as const;
 
 const backfillResponse = z.object({
@@ -1547,20 +1581,28 @@ const backfillResponse = z.object({
 // whose hash is already on the board (recorded by recordTip or by an
 // earlier backfill run) is skipped and reported as already present.
 // The pass repeats (bounded, like insertCreditConfirmed) until a
-// fresh read confirms BOTH hashes are on the board, and throws if
-// they can't be confirmed — success never reports rows the board
-// doesn't have.
+// fresh read confirms EVERY entry's hash is on the board, and
+// throws if they can't be confirmed — success never reports rows
+// the board doesn't have.
 async function runVerifiedTipBackfill(
   ctx: Ctx,
 ): Promise<z.infer<typeof backfillResponse>> {
   const db = ctx.db<typeof schema>();
-  const giverProfile = await resolveProfile(VERIFIED_TIP_BACKFILL[0].giverFid);
-  const giver = {
-    fid: VERIFIED_TIP_BACKFILL[0].giverFid,
-    username: giverProfile?.username ?? VERIFIED_TIP_BACKFILL[0].giverUsernameFallback,
-    displayName: giverProfile?.displayName ?? null,
-    pfpUrl: giverProfile?.pfpUrl ?? null,
-  };
+  // Giver profiles are resolved per entry (entries do not all share
+  // one giver) and cached by fid; recipient profiles likewise.
+  const giverProfiles = new Map<number, FarcasterProfile | null>();
+  async function giverFor(entry: (typeof VERIFIED_TIP_BACKFILL)[number]) {
+    if (!giverProfiles.has(entry.giverFid)) {
+      giverProfiles.set(entry.giverFid, await resolveProfile(entry.giverFid));
+    }
+    const profile = giverProfiles.get(entry.giverFid) ?? null;
+    return {
+      fid: entry.giverFid,
+      username: profile?.username ?? entry.giverUsernameFallback,
+      displayName: profile?.displayName ?? null,
+      pfpUrl: profile?.pfpUrl ?? null,
+    };
+  }
   // Recipient profiles are resolved once and reused across attempts.
   const recipientProfiles = new Map<number, FarcasterProfile | null>();
   // Entries already on the board when this call first looked, and
@@ -1594,6 +1636,7 @@ async function runVerifiedTipBackfill(
         displayName: recipientProfile?.displayName ?? null,
         pfpUrl: recipientProfile?.pfpUrl ?? null,
       };
+      const giver = await giverFor(entry);
       try {
         const [row] = await db
           .insert(schema.credits)
@@ -1674,6 +1717,7 @@ const CATEGORY_LABELS: Record<string, string> = {
   fixed: "Fixed it",
   gear: "Lent gear",
   knowledge: "Shared knowledge",
+  leap: "Quantum leap",
   fed: "Fed me",
   day: "Made my day",
   // Retired categories: no longer accepted for new credits, but their
@@ -1685,20 +1729,21 @@ const CATEGORY_LABELS: Record<string, string> = {
   pot: "Pot contribution",
 };
 
-// The notification body names the giver and the category, with the
+// The notification body names the giver and the reason(s), with the
 // note appended only when there is one — e.g.
 // "@bhammond thanked you · Generous — 'Brought me dark chocolate from
-// Georgia'". The spec caps the body at 128 characters, so a long note
-// is trimmed to fit.
+// Georgia'". A credit can carry several reasons (multi-select); all
+// of their labels are listed, joined with " · ". The spec caps the
+// body at 128 characters, so a long note is trimmed to fit.
 function notificationBody(
   giver: { username: string | null; displayName: string | null },
-  category: string,
+  categories: string[],
   note: string,
 ): string {
   const giverLabel = giver.username
     ? `@${giver.username}`
     : (giver.displayName ?? "Someone");
-  const label = CATEGORY_LABELS[category] ?? "Kindness";
+  const label = categories.map((c) => CATEGORY_LABELS[c] ?? "Kindness").join(" · ");
   let body = `${giverLabel} thanked you · ${label}`;
   const trimmed = note.trim();
   if (trimmed) body += ` — '${trimmed}'`;
@@ -1719,7 +1764,7 @@ async function sendCreditNotification(
     creditId: number;
     recipientFid: number;
     giver: { username: string | null; displayName: string | null };
-    category: string;
+    categories: string[];
     note: string;
   },
 ): Promise<void> {
@@ -1748,7 +1793,7 @@ async function sendCreditNotification(
         body: JSON.stringify({
           notificationId: `kindness-credit-${args.creditId}`,
           title: NOTIFICATION_TITLE,
-          body: notificationBody(args.giver, args.category, args.note),
+          body: notificationBody(args.giver, args.categories, args.note),
           targetUrl: APP_HOME_URL,
           tokens: [stored.token],
         }),
@@ -2106,6 +2151,7 @@ export const Actions = {
           recipientDisplayName: row.recipientDisplayName,
           recipientPfpUrl: row.recipientPfpUrl,
           category: row.category,
+          categories: parseStoredCategories(row.categories),
           note: row.note,
           txHash: row.txHash,
           tipToken: row.tipToken,
@@ -2187,16 +2233,29 @@ export const Actions = {
 
   giveCredit: defineAction({
     description:
-      "Gives one kindness credit to a Farcaster member picked from user search. The giver's identity comes only from their server-verified Quick Auth token (audience pinned to ns-kindness-credits.vercel.app) — there is no other way to write; self-thanks, exact duplicates within 15 minutes, and rate-limit excesses are rejected server-side, a giver may thank the same recipient at most once per Asia/Almaty calendar day (a second same-day thank-you to that person is rejected with a plain message; tips are exempt from this per-pair daily limit), and a retried submission with the same idempotency key returns the original credit instead of duplicating it.",
+      "Gives one kindness credit to a Farcaster member picked from user search. The giver's identity comes only from their server-verified Quick Auth token (audience pinned to ns-kindness-credits.vercel.app) — there is no other way to write; self-thanks, exact duplicates within 15 minutes, and rate-limit excesses are rejected server-side, a giver may thank the same recipient at most once per Asia/Almaty calendar day (a second same-day thank-you to that person is rejected with a plain message; tips are exempt from this per-pair daily limit), and a retried submission with the same idempotency key returns the original credit instead of duplicating it. A credit carries one or more reasons: pass `categories` (an array of 1+ reason ids) or the legacy single `category`; the row stores the full list and keeps the first entry in `category`.",
     request: z.object({
       auth: authShape,
       recipientFid: z.number().int().positive(),
-      category: z.enum(CATEGORIES),
+      category: z.enum(CATEGORIES).optional(),
+      categories: z.array(z.enum(CATEGORIES)).min(1).max(CATEGORIES.length).optional(),
       note: z.string().trim().max(120).default(""),
       idempotencyKey: z.string().trim().min(8).max(64),
     }),
     response: writeResponse,
     async handler(ctx, args): Promise<z.infer<typeof writeResponse>> {
+      // Reasons: `categories` (the multi-select form) wins when
+      // present; the legacy single `category` still works. The zod
+      // schema already rejects an empty array and any unknown id.
+      const pickedCategories: string[] = args.categories
+        ? [...new Set(args.categories)]
+        : args.category
+          ? [args.category]
+          : [];
+      if (pickedCategories.length === 0) {
+        throw new Error("Pick what they did.");
+      }
+      const primaryCategory = pickedCategories[0]!;
       const caller = await resolveCaller(args.auth);
       const db = ctx.db<typeof schema>();
 
@@ -2248,7 +2307,7 @@ export const Actions = {
       const duplicate = mine.find(
         (row) =>
           row.recipientFid === args.recipientFid &&
-          row.category === args.category &&
+          row.category === primaryCategory &&
           now - row.createdAt.getTime() < DUPLICATE_WINDOW_MS,
       );
       if (duplicate) {
@@ -2279,7 +2338,8 @@ export const Actions = {
               recipientUsername: recipient.username,
               recipientDisplayName: recipient.displayName,
               recipientPfpUrl: recipient.pfpUrl,
-              category: args.category,
+              category: primaryCategory,
+              categories: JSON.stringify(pickedCategories),
               note: args.note,
               idempotencyKey: args.idempotencyKey,
             })
@@ -2298,7 +2358,7 @@ export const Actions = {
         creditId: row.id,
         recipientFid: recipient.fid,
         giver: { username: caller.username, displayName: caller.displayName },
-        category: args.category,
+        categories: pickedCategories,
         note: args.note,
       });
       return { creditId: row.id, duplicate: false };
@@ -2425,7 +2485,7 @@ export const Actions = {
 
   backfillVerifiedTips: defineAction({
     description:
-      "Backfills two owner-verified on-chain tips from Dec 14, 2026 (1 USDC each from @bhammond to @warfield and @itsfranco on Base) whose recordTip step never landed after the wallets confirmed. The tip data is fixed in code — nothing caller-supplied is inserted — profiles are resolved server-side from the fids exactly like recordTip, and each insert is keyed by its transaction hash under the same one-tip-per-hash guard, so re-running returns alreadyPresent for both and inserts nothing.",
+      "Backfills owner-verified on-chain tips whose recordTip step never landed after the wallets confirmed: two from Dec 14, 2026 (1 USDC each from @bhammond to @warfield and @itsfranco on Base) and one from Dec 27, 2026 (0.25 USDC from @nikkiwordsmith to @mehdi-benembarek). The tip data is fixed in code — nothing caller-supplied is inserted — each entry's giver and recipient profiles are resolved server-side from that entry's own fids exactly like recordTip, and each insert is keyed by its transaction hash under the same one-tip-per-hash guard, so re-running returns alreadyPresent for all of them and inserts nothing.",
     request: z.object({}),
     response: backfillResponse,
     async handler(ctx): Promise<z.infer<typeof backfillResponse>> {
