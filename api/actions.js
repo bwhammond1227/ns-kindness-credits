@@ -12,6 +12,7 @@ import fs from "node:fs";
 //                       "getRecipientWallets" | "giveCredit" |
 //                       "suggestCategory" | "recordTip" |
 //                       "backfillVerifiedTips" |
+//                       "importBoardSnapshot" |
 //                       "recordPotContribution" | "markPotFinalized" |
 //                       "setPotContractAddress",
 //                       args: {...} }
@@ -1795,6 +1796,54 @@ async function backfillVerifiedTips() {
   };
 }
 
+// ---------- one-time board import (storage migration) ----------
+// TEMPORARY: importBoardSnapshot seeds the board into Upstash
+// Redis during the storage migration, and is removed once the
+// migration lands. It can only ever fill an EMPTY board, only
+// with the one-time import key below, and only with the one
+// snapshot this migration was built for: the payload is rejected
+// unless its pot contract address is the deployed KindnessPot
+// address, it carries exactly 50 credits, and its seq equals the
+// highest credit id in the snapshot. On success the doc is saved
+// through the normal saveDoc path and re-loaded fresh; the
+// import counts only when that fresh read shows the same 50
+// credits and seq.
+const BOARD_IMPORT_KEY = "93cddc02b55194e0befb54648cb3f065";
+const BOARD_IMPORT_POT_CONTRACT_ADDRESS = "0xd1290f986b74efb1a87ae843a0ce2acf08ce046b";
+const BOARD_IMPORT_CREDIT_COUNT = 50;
+
+async function importBoardSnapshot(args) {
+  if (!args || args.key !== BOARD_IMPORT_KEY) {
+    throw new Error("Invalid import key.");
+  }
+  const current = normalizeDoc(await loadDoc());
+  if (current.credits.length > 0) {
+    throw new Error("board not empty");
+  }
+  const doc = normalizeDoc(args.doc);
+  if (doc.potContractAddress !== BOARD_IMPORT_POT_CONTRACT_ADDRESS) {
+    throw new Error("Snapshot failed validation: unexpected pot contract address.");
+  }
+  if (!Array.isArray(doc.credits) || doc.credits.length !== BOARD_IMPORT_CREDIT_COUNT) {
+    throw new Error("Snapshot failed validation: expected exactly 50 credits.");
+  }
+  const maxCreditId = doc.credits.reduce(
+    (max, row) => Math.max(max, row && typeof row.id === "number" ? row.id : 0),
+    0
+  );
+  if (doc.seq !== maxCreditId) {
+    throw new Error("Snapshot failed validation: seq does not match the highest credit id.");
+  }
+  await saveDoc(doc);
+  const stored = normalizeDoc(await loadDoc());
+  if (stored.credits.length !== BOARD_IMPORT_CREDIT_COUNT || stored.seq !== doc.seq) {
+    throw new Error(
+      "That import couldn't be confirmed on the shared board — check the board before trying again."
+    );
+  }
+  return { imported: BOARD_IMPORT_CREDIT_COUNT, seq: stored.seq };
+}
+
 // ---------- pot escrow (record + finalize) ----------
 // Records one confirmed on-chain contribution to the KindnessPot
 // escrow as a kind "pot" row, after the contributor's wallet has
@@ -2558,6 +2607,9 @@ export default async (req, res) => {
     }
     if (action === "backfillVerifiedTips") {
       return res.status(200).json(await backfillVerifiedTips());
+    }
+    if (action === "importBoardSnapshot") {
+      return res.status(200).json(await importBoardSnapshot(args));
     }
     if (action === "recordPotContribution") {
       return res.status(200).json(await recordPotContribution(args));
