@@ -55,7 +55,20 @@ export interface Person {
   tippedUsdc: string;
 }
 
+export interface CategorySuggestion {
+  id: string;
+  fid: number;
+  username: string | null;
+  displayName: string | null;
+  text: string;
+  createdAt: string;
+}
+
 export interface Board {
+  // Member-suggested reason categories, newest first — present
+  // ONLY when the board was read with the app owner's verified
+  // Quick Auth token; absent for every other caller.
+  categorySuggestions?: CategorySuggestion[];
   credits: Credit[];
   standings: Person[];
   mostThankedThisWeek: {
@@ -199,7 +212,8 @@ async function call<T>(action: string, args: Record<string, unknown>): Promise<T
 }
 
 export const api = {
-  getBoard: (_args: Record<string, never>) => call<Board>("getBoard", {}),
+  getBoard: (args: { auth?: { token: string } }) =>
+    call<Board>("getBoard", args.auth ? { auth: args.auth } : {}),
   searchUsers: (args: { query: string }) =>
     call<{ users: SearchUserResult[] }>("searchUsers", args),
   getRecipientWallets: (args: { fid: number }) =>
@@ -212,6 +226,11 @@ export const api = {
     note: string;
     idempotencyKey: string;
   }) => call<WriteResult>("giveCredit", args),
+  // Suggests a new reason category (Quick Auth required, like
+  // giveCredit). Returns the stored suggestion; the list itself is
+  // only ever returned by getBoard to the app owner.
+  suggestCategory: (args: { auth: { token: string }; text: string }) =>
+    call<CategorySuggestion>("suggestCategory", args),
   recordTip: (args: {
     auth: { token: string };
     recipientFid: number;
