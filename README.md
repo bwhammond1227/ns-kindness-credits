@@ -266,6 +266,48 @@ deployment tooling). Then paste the deployed address into
 `KINDNESS_POT_CONTRACT_ADDRESS` in `src/App.tsx` and redeploy the
 app. Until that happens, production behavior is unchanged.
 
+## Stale-read repair + multi-reason credits (Dec 27, 2026)
+
+A confirmed 0.25 USDC tip from @nikkiwordsmith to @mehdi-benembarek
+failed to record with "That save couldn't be confirmed on the shared
+board": the private Blob read could serve a stale copy after an
+overwrite, so `mutateDoc`'s confirm-by-reread exhausted its attempts
+on a write that had actually landed. Fixes, all in this package:
+
+- `blobRead` appends a unique cache-busting query string
+  (timestamp + random) to the private blob read URL on every read
+  (`cache: "no-store"` kept).
+- `mutateDoc`'s confirmation schedule widened to 8 attempts with
+  delays 200/400/800/1500/3000/5000/8000/12000 ms (≈31s of
+  patience); the honest unconfirmed error is unchanged when a write
+  truly can't be confirmed.
+- `vercel.json` gives `api/actions.js` and `api/webhook.js`
+  `maxDuration: 60` so the longer confirmation loop fits.
+- The client retries a `giveCredit` / `recordTip` call that returns
+  the "couldn't be confirmed" error with the IDENTICAL arguments
+  (same idempotency key / same tx hash) up to 3 more times, ~5s
+  apart, before showing the error; the pending-tip localStorage
+  record is kept until the board confirms the tip.
+- `backfillVerifiedTips` gained a third entry — that tip
+  (0.25 USDC, tx `0xd2ad33f3…b785a2d`, on-chain
+  2026-12-27T10:53:57Z) — and now resolves each entry's giver
+  profile from that entry's own `giverFid`. Still idempotent under
+  the one-tip-per-hash rule. After deploying, POST
+  `{ action: "backfillVerifiedTips", args: {} }` to `/api/actions`
+  once to land it on the production board.
+
+Reason chips are now multi-select: tapping toggles a reason on/off
+and at least one must be picked. New reason `leap` — "Quantum
+leap" (Rocket icon), right after "Shared knowledge", for original
+ideas that move the whole conversation forward. `giveCredit`
+accepts `categories` (1+ valid ids; an empty array is rejected) as
+well as the legacy single `category`; rows store `categories: [...]`
+and `category` = the first entry. Feed rows and the thank-you
+notification body show all picked labels joined with " · "; older
+rows render exactly as before. A credit still counts once —
+standings, Social Credit Score, pot math, and the per-pair daily
+limit are unchanged.
+
 ## Deploy
 
 ```sh
