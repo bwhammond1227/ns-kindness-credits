@@ -359,6 +359,29 @@ const POT_OWNER_FID = 3354673;
 const POT_WEEK_EXCLUDED_FIDS = {
   1797793200: [37]
 };
+// Purple-flag pot eligibility, from week 2 onward: from the week
+// whose weekId is 1798398000 (Dec 28, 2026 – Jan 3, 2027) a pot
+// recipient must carry the verified Network School flag — the
+// Farcaster profile field profile.networkSchool === true, read per
+// fid from Warpcast's public user-by-fid endpoint — to appear in
+// the pot leaders (and therefore in the finalize list, which
+// derives from them). buildPotLeaders drops a recipient whose
+// resolved status is "not flagged" before ranking, alongside the
+// per-week exclusions above. The rule is pot-only: credits,
+// standings, scores, Most Thanked, the feed, and Kindness paid are
+// unchanged for everyone, and week 1 (weekId 1797793200, already
+// finalized and paid) is never re-filtered. Resolved statuses are
+// cached per fid on the board doc (doc.nsFlagByFid —
+// { [fid]: { flagged, checkedAt } }), refreshed after 24 hours;
+// resolvePotNsFlags below fills the cache for the fids actually in
+// contention before the board is built. A failed lookup keeps the
+// last known status, and a fid with no resolved status yet stays
+// eligible for that read — a Warpcast outage can never break or
+// distort the board — and is retried on a later read.
+const POT_NS_FLAG_RULE_START_WEEK_ID = 1798398000;
+const POT_NS_FLAG_CACHE_TTL_MS = 24 * 60 * 60 * 1000;
+const POT_NS_FLAG_LOOKUP_TIMEOUT_MS = 2500;
+const POT_NS_FLAG_LOOKUP_CONCURRENCY = 4;
 // Pot contributor chain sync (see syncPotContributionsFromChain
 // below): keccak256("Contributed(uint256,address,uint256)") — the
 // KindnessPot contract's contribution event topic; the block its
@@ -407,7 +430,8 @@ function seed() {
     potContractAddress: null,
     potContractTxHash: null,
     potChainSyncLastBlock: null,
-    categorySuggestions: []
+    categorySuggestions: [],
+    nsFlagByFid: {}
   };
 }
 
@@ -425,6 +449,13 @@ function normalizeDoc(doc) {
   if (typeof doc.potContractTxHash !== "string") doc.potContractTxHash = null;
   if (typeof doc.potChainSyncLastBlock !== "number") doc.potChainSyncLastBlock = null;
   if (!Array.isArray(doc.categorySuggestions)) doc.categorySuggestions = [];
+  if (
+    !doc.nsFlagByFid ||
+    typeof doc.nsFlagByFid !== "object" ||
+    Array.isArray(doc.nsFlagByFid)
+  ) {
+    doc.nsFlagByFid = {};
+  }
   return doc;
 }
 
@@ -764,6 +795,176 @@ async function resolveProfile(fid) {
   }
 }
 
+// ---------- pot purple-flag eligibility ----------
+// The cached flag status for a fid, or null when no status has
+// been resolved yet. A status counts as resolved whenever its
+// `flagged` is a real boolean — even a stale one: a failed refresh
+// keeps the last known status (see resolvePotNsFlags).
+function potNsFlagCacheEntry(doc, fid) {
+  const entry = (doc.nsFlagByFid || {})[String(fid)];
+  if (!entry || typeof entry !== "object" || typeof entry.flagged !== "boolean") {
+    return null;
+  }
+  return entry;
+}
+
+// The fids actually in contention for a flag-filtered pot week:
+// every recipient with at least one received credit inside the
+// current week's window, plus the previous week's window when
+// that week is a flag-filtered escrow week (its leaders drive the
+// finalize list). Weeks before the rule starts contribute nobody,
+// so week 1 never triggers a lookup.
+function potNsFlagCandidateFids(doc) {
+  const now = Date.now();
+  if (now < WEEKLY_KINDNESS_POT_START_MS) return [];
+  const potWeek = calendarWeekRange(now);
+  const weeks = [];
+  if (Math.floor(potWeek.startMs / 1000) >= POT_NS_FLAG_RULE_START_WEEK_ID) {
+    weeks.push({
+      startMs: Math.max(potWeek.startMs, WEEKLY_KINDNESS_POT_START_MS),
+      endMs: potWeek.endMs
+    });
+  }
+  const prevPotWeek = calendarWeekRange(potWeek.startMs - 1);
+  if (
+    prevPotWeek.startMs >= WEEKLY_KINDNESS_POT_ESCROW_START_MS &&
+    Math.floor(prevPotWeek.startMs / 1000) >= POT_NS_FLAG_RULE_START_WEEK_ID
+  ) {
+    weeks.push({
+      startMs: Math.max(prevPotWeek.startMs, WEEKLY_KINDNESS_POT_START_MS),
+      endMs: prevPotWeek.endMs
+    });
+  }
+  if (weeks.length === 0) return [];
+  const fids = new Set();
+  for (const row of dedupeCreditRows(doc.credits)) {
+    if (row.kind === "pot") continue;
+    if (!Number.isInteger(row.recipientFid) || row.recipientFid <= 0) continue;
+    const inWindow = weeks.some(
+      (week) => row.createdAt >= week.startMs && row.createdAt <= week.endMs
+    );
+    if (inWindow) fids.add(row.recipientFid);
+  }
+  return Array.from(fids).sort((a, b) => a - b);
+}
+
+// One flag lookup against Warpcast's public user-by-fid endpoint:
+// true when the profile carries networkSchool === true, false when
+// the account resolves without the flag, and null when the lookup
+// itself failed (network error, timeout, non-OK or malformed
+// response) — null is never stored, so the fid keeps its last known
+// status, or stays eligible when it has none, and is retried on a
+// later read.
+async function fetchNetworkSchoolFlag(fid) {
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), POT_NS_FLAG_LOOKUP_TIMEOUT_MS);
+  try {
+    const res = await fetch("https://api.warpcast.com/v2/user-by-fid?fid=" + fid, {
+      headers: { accept: "application/json" },
+      signal: ctrl.signal
+    });
+    if (!res.ok) return null;
+    const data = await res.json();
+    const user = data && data.result && data.result.user;
+    if (!user || typeof user !== "object") return null;
+    return !!(user.profile && user.profile.networkSchool === true);
+  } catch (e) {
+    return null;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+// Resolves flag statuses for a list of fids with bounded
+// concurrency. Only successful lookups land in the returned map.
+async function lookupNetworkSchoolFlags(fids) {
+  const resolved = new Map();
+  let nextIndex = 0;
+  const worker = async () => {
+    while (nextIndex < fids.length) {
+      const fid = fids[nextIndex];
+      nextIndex += 1;
+      const flagged = await fetchNetworkSchoolFlag(fid);
+      if (flagged !== null) resolved.set(fid, flagged);
+    }
+  };
+  const workerCount = Math.min(POT_NS_FLAG_LOOKUP_CONCURRENCY, fids.length);
+  await Promise.all(Array.from({ length: workerCount }, () => worker()));
+  return resolved;
+}
+
+// Fills doc.nsFlagByFid for the pot contenders whose cached status
+// is missing or older than the TTL, and persists the fresh results
+// through mutateDoc — the same safe save path as every other board
+// write, so a cache refresh can never clobber a concurrent credit.
+// Nothing here may fail the board: any error leaves the doc's last
+// known statuses in place (freshly resolved ones are still applied
+// to the in-memory doc for this read) and the next read retries.
+async function resolvePotNsFlags(doc) {
+  normalizeDoc(doc);
+  const candidateFids = potNsFlagCandidateFids(doc);
+  if (candidateFids.length === 0) return;
+  const now = Date.now();
+  const staleFids = candidateFids.filter((fid) => {
+    const entry = potNsFlagCacheEntry(doc, fid);
+    return !(
+      entry &&
+      typeof entry.checkedAt === "number" &&
+      now - entry.checkedAt < POT_NS_FLAG_CACHE_TTL_MS
+    );
+  });
+  if (staleFids.length === 0) return;
+  let resolved = null;
+  try {
+    resolved = await lookupNetworkSchoolFlags(staleFids);
+  } catch (e) {
+    resolved = null;
+  }
+  if (!resolved || resolved.size === 0) return;
+  const checkedAt = Date.now();
+  const updates = {};
+  for (const [fid, flagged] of resolved) {
+    updates[String(fid)] = { flagged, checkedAt };
+  }
+  // A stored entry stamped at or after this run's checkedAt is
+  // newer than anything this run learned and always wins.
+  const hasCurrentEntries = (d) =>
+    Object.keys(updates).every((fidKey) => {
+      const stored = d.nsFlagByFid[fidKey];
+      return (
+        stored &&
+        typeof stored.checkedAt === "number" &&
+        stored.checkedAt >= checkedAt
+      );
+    });
+  try {
+    const outcome = await mutateDoc(
+      (d) => {
+        normalizeDoc(d);
+        return hasCurrentEntries(d) ? updates : null;
+      },
+      (d) => {
+        normalizeDoc(d);
+        for (const fidKey of Object.keys(updates)) {
+          const stored = d.nsFlagByFid[fidKey];
+          if (
+            stored &&
+            typeof stored.checkedAt === "number" &&
+            stored.checkedAt >= checkedAt
+          ) {
+            continue;
+          }
+          d.nsFlagByFid[fidKey] = { ...updates[fidKey] };
+        }
+        return updates;
+      }
+    );
+    doc.nsFlagByFid = outcome.doc.nsFlagByFid;
+  } catch (e) {
+    doc.nsFlagByFid = { ...doc.nsFlagByFid, ...updates };
+  }
+}
+
 // Turns a write's auth payload into a caller identity. The token is
 // the only way in: a token that fails verification is a hard
 // rejection.
@@ -1055,11 +1256,23 @@ function buildBoard(doc, viewerFid) {
   // and the previous (finalize) week. Fids excluded for the week
   // (POT_WEEK_EXCLUDED_FIDS, keyed by the week's weekId) are dropped
   // before ranking, so they can neither place nor be finalized.
+  // From week 2 onward (weekId >= POT_NS_FLAG_RULE_START_WEEK_ID) a
+  // recipient whose resolved purple-flag status is "not flagged" is
+  // dropped the same way, before ranking; a fid with no resolved
+  // status yet stays eligible (benefit of the doubt — see
+  // resolvePotNsFlags). Week 1 predates the rule and is never
+  // re-filtered.
   const buildPotLeaders = (countMap, earliestMap, weekStartMs) => {
-    const excludedFids =
-      POT_WEEK_EXCLUDED_FIDS[Math.floor(weekStartMs / 1000)] || [];
+    const weekIdSec = Math.floor(weekStartMs / 1000);
+    const excludedFids = POT_WEEK_EXCLUDED_FIDS[weekIdSec] || [];
+    const flagRuleApplies = weekIdSec >= POT_NS_FLAG_RULE_START_WEEK_ID;
     return Array.from(people.values())
       .filter((p) => !excludedFids.includes(p.fid))
+      .filter((p) => {
+        if (!flagRuleApplies) return true;
+        const entry = potNsFlagCacheEntry(doc, p.fid);
+        return !(entry && entry.flagged === false);
+      })
       .filter((p) => (countMap.get(p.key) || 0) > 0)
       .sort((a, b) => {
         const ca = countMap.get(a.key) || 0;
@@ -2542,6 +2755,11 @@ export default async (req, res) => {
       // contribution whose recordPotContribution call never
       // landed, so this response already includes it.
       await syncPotContributionsFromChain(doc);
+      // Fill the purple-flag cache for this week's (and last
+      // week's) pot contenders before the leaders are built, so
+      // buildPotLeaders can apply the week-2-onward flag rule from
+      // doc.nsFlagByFid. Never allowed to fail the board.
+      await resolvePotNsFlags(doc);
       // Category suggestions ride along ONLY for the verified
       // owner: an optional Quick Auth token on the read is
       // verified (a bad or missing token is not an error — the
