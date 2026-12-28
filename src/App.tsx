@@ -1949,9 +1949,13 @@ export function App() {
     );
   }
 
-  async function contributeToPot() {
+  // The winner-rollover card calls this same flow with the prize
+  // amount as amountOverride — one code path, one set of wallet
+  // guards and status messages, never a parallel flow.
+  async function contributeToPot(amountOverride?: string) {
     if (!kindnessPot) return;
-    if (!/^\d+(\.\d+)?$/.test(potAmount) || parseFloat(potAmount) <= 0) {
+    const amount = amountOverride ?? potAmount;
+    if (!/^\d+(\.\d+)?$/.test(amount) || parseFloat(amount) <= 0) {
       sayPot("Pick an amount or type a custom one first.", true);
       return;
     }
@@ -1978,7 +1982,7 @@ export function App() {
         account = connected.account;
       }
       await ensureBase(provider);
-      const amountUnits = toUnits(potAmount, 6);
+      const amountUnits = toUnits(amount, 6);
       // Balances up front, exactly like a tip: never enter the
       // wallet-waiting state for a wallet that can't pay.
       const balances = await refreshBalances(provider, account);
@@ -2092,7 +2096,7 @@ export function App() {
         setPotBusy(false);
         return;
       }
-      const pending: PendingPot = { txHash: hash, amount: potAmount, weekId };
+      const pending: PendingPot = { txHash: hash, amount, weekId };
       setPendingPot(pending);
       setPotBusy(false);
       await recordPendingPot(pending);
@@ -2695,6 +2699,99 @@ export function App() {
   // with no leaders and no prizes yet.
   const potNotStarted = kindnessPot !== null && !kindnessPot.hasStarted;
   const potStartLabel = kindnessPot?.startLabel ?? "Monday, Dec 21";
+
+  // ----- Winner rollover (Pot tab) -----
+  // When last week was finalized on-chain, the signed-in member is
+  // one of its winners, and the current week is exactly the week
+  // after, the Pot tab opens with a card offering to roll the prize
+  // straight into this week's pot through the ordinary contribute
+  // flow (contributeToPot with the prize amount — same wallet
+  // guards, balance checks, and status messages). The card hides
+  // once this week's recorded contributions — or a pending,
+  // confirmed-but-unrecorded one — already show this winner putting
+  // at least the prize amount in (from any device), and "Keep it
+  // instead" dismisses it per fid + won week on this device.
+  const [rolloverDismissedKeys, setRolloverDismissedKeys] = useState<string[]>(() => {
+    try {
+      const raw = localStorage.getItem("kc-rollover-dismissed");
+      if (!raw) return [];
+      const parsed: unknown = JSON.parse(raw);
+      return Array.isArray(parsed)
+        ? parsed.filter((k): k is string => typeof k === "string")
+        : [raw];
+    } catch {
+      return [];
+    }
+  });
+  const [rolloverArmed, setRolloverArmed] = useState(false);
+  const [rolloverDone, setRolloverDone] = useState(false);
+  const lastWeekFinalized = kindnessPot?.lastWeek?.finalized ?? null;
+  const rolloverWinner =
+    fcUser !== null &&
+    kindnessPot !== null &&
+    kindnessPot.lastWeek !== null &&
+    lastWeekFinalized !== null &&
+    kindnessPot.weekId === kindnessPot.lastWeek.weekId + 604800
+      ? (lastWeekFinalized.winners.find((w) => w.fid === fcUser.fid) ?? null)
+      : null;
+  // Week numbers count from the pot's first week (the Monday the
+  // server reports as startsAt): the finalized week is Week N and
+  // the current one, exactly a week later, is Week N+1.
+  const potStartMs = kindnessPot ? Date.parse(kindnessPot.startsAt) : Number.NaN;
+  const rolloverWeekNumber =
+    kindnessPot?.lastWeek && Number.isFinite(potStartMs)
+      ? Math.round((kindnessPot.lastWeek.weekId * 1000 - potStartMs) / 604_800_000) + 1
+      : 0;
+  const rolloverPrize = rolloverWinner ? parseFloat(rolloverWinner.amountUsdc) || 0 : 0;
+  const rolledFromBoard =
+    rolloverWinner !== null &&
+    fcUser !== null &&
+    potContributions.some(
+      (c) => c.fid === fcUser.fid && (parseFloat(c.amountUsdc) || 0) >= rolloverPrize,
+    );
+  const rolledPending =
+    rolloverWinner !== null &&
+    pendingPot !== null &&
+    kindnessPot !== null &&
+    pendingPot.weekId === kindnessPot.weekId &&
+    (parseFloat(pendingPot.amount) || 0) >= rolloverPrize;
+  useEffect(() => {
+    if (rolloverArmed && (rolledFromBoard || rolledPending)) setRolloverDone(true);
+  }, [rolloverArmed, rolledFromBoard, rolledPending]);
+  const rolloverKey =
+    fcUser !== null && kindnessPot?.lastWeek
+      ? `${fcUser.fid}:${kindnessPot.lastWeek.weekId}`
+      : null;
+  const rolloverDismissed = rolloverKey !== null && rolloverDismissedKeys.includes(rolloverKey);
+  const showRolloverCard =
+    rolloverWinner !== null &&
+    escrowActive &&
+    (rolloverDone || (!rolledFromBoard && !rolledPending && !rolloverDismissed));
+
+  function rollOverPrize() {
+    if (!rolloverWinner) return;
+    setRolloverArmed(true);
+    // Pre-fill the contribute panel's custom amount with the prize
+    // too, so the panel below shows exactly what is being sent.
+    setPotCustom(rolloverWinner.amountUsdc);
+    void contributeToPot(rolloverWinner.amountUsdc);
+  }
+
+  function dismissRollover() {
+    if (rolloverKey === null) return;
+    // Every fid + won week keeps its own dismissal: the stored
+    // value is the JSON list of dismissed keys, never overwritten
+    // by a later week's (or another account's) dismissal.
+    const next = rolloverDismissedKeys.includes(rolloverKey)
+      ? rolloverDismissedKeys
+      : [...rolloverDismissedKeys, rolloverKey];
+    setRolloverDismissedKeys(next);
+    try {
+      localStorage.setItem("kc-rollover-dismissed", JSON.stringify(next));
+    } catch {
+      // private mode etc. — the in-session state still hides it
+    }
+  }
   const nextTierLabel = myTier.next ? tierLabelAt(myTier.next) : null;
 
   return (
@@ -3473,6 +3570,84 @@ export function App() {
 
         {/* ===== Pot tab, part 1: the Weekly Kindness Pot card ===== */}
         <div style={{ display: activeTab === "pot" ? undefined : "none" }}>
+        {/* Winner rollover — renders only for a winner of last
+            week's finalized pot, only during the week right after
+            (see the rollover derivation above); everyone else's Pot
+            tab is unchanged. The gold button runs the ordinary
+            contribute flow pre-filled with the prize amount, so its
+            status messages land in the contribute panel below —
+            mirrored here while a rollover is in flight so the
+            feedback sits where the winner tapped. */}
+        {showRolloverCard && rolloverWinner ? (
+          <section
+            className="rounded-2xl p-3.5 mb-3"
+            style={{ background: "var(--surface)", border: "1px solid var(--gold-coin)" }}
+            aria-label="You won last week's kindness pot"
+          >
+            {rolloverDone ? (
+              <>
+                <h2 className="text-[15px] font-extrabold m-0">✓ Rolled over</h2>
+                <p className="m-0 mt-1.5 text-sm leading-snug">
+                  Your {rolloverWinner.amountUsdc} USDC is in Week {rolloverWeekNumber + 1}'s
+                  pot. Thanks for keeping the kindness going.
+                </p>
+              </>
+            ) : (
+              <>
+                <h2 className="text-[15px] font-extrabold m-0">
+                  🏆 You won Week {rolloverWeekNumber}
+                </h2>
+                <p className="m-0 mt-1.5 text-sm leading-snug">
+                  {rolloverWinner.amountUsdc} USDC is in your wallet.
+                </p>
+                <button
+                  type="button"
+                  onClick={rollOverPrize}
+                  disabled={potBusy || potRecording}
+                  className="w-full rounded-xl py-3 font-extrabold text-[13px] whitespace-nowrap mt-3 disabled:opacity-60"
+                  style={{ background: "var(--gold-coin)", color: "#3D2A00" }}
+                >
+                  {potBusy
+                    ? "Working with your wallet…"
+                    : `Roll ${rolloverWinner.amountUsdc} USDC into Week ${rolloverWeekNumber + 1}'s pot`}
+                </button>
+                {potBusy && potSlow ? (
+                  <button
+                    type="button"
+                    onClick={cancelPotWait}
+                    className="w-full rounded-xl py-2.5 font-extrabold text-sm mt-2"
+                    style={{ background: "var(--surface-alt)", color: "var(--accent)" }}
+                  >
+                    Cancel waiting
+                  </button>
+                ) : null}
+                {rolloverArmed && potStatus ? (
+                  <div
+                    role="status"
+                    className="mt-3 rounded-xl px-3 py-2.5 text-sm leading-snug"
+                    style={{
+                      background: potStatus.isErr ? "var(--danger-soft)" : "var(--gold-soft)",
+                      color: potStatus.isErr ? "var(--danger)" : "var(--text)",
+                    }}
+                  >
+                    {potStatus.msg}
+                  </div>
+                ) : null}
+                <button
+                  type="button"
+                  onClick={dismissRollover}
+                  className="w-full py-2 font-bold text-sm mt-1.5"
+                  style={{ color: "var(--dim)" }}
+                >
+                  Keep it instead
+                </button>
+                <p className="m-0 mt-1 text-xs text-center" style={{ color: "var(--dim)" }}>
+                  Two taps in your wallet: approve + contribute. Gas ≈ a cent on Base.
+                </p>
+              </>
+            )}
+          </section>
+        ) : null}
         {/* Weekly Kindness Pot — the Pot tab's card.
             The app never custodies money. In escrow mode (an
             effective contract address — the build-time constant or
