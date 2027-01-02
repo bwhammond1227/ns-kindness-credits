@@ -219,6 +219,24 @@ when someone thanks them:
   SDK's `addMiniApp` action) — shows only inside a Farcaster client,
   and hides for good once the app is added or the line is dismissed.
 
+## Weekly Kindness Pot — purple-flag eligibility
+
+From week 2 onward (weekId >= 1798398000, Dec 28, 2026 – Jan 3,
+2027) the pot counts a credit only when BOTH sides of it carry the
+verified Network School flag (`profile.networkSchool === true` on
+Warpcast's public user-by-fid, resolved per fid server-side and
+cached 24h in `doc.nsFlagByFid`): a recipient whose resolved
+status is "not flagged" is dropped from the pot leaders (and so
+from the finalize list), and a credit whose GIVER's resolved
+status is "not flagged" adds nothing to anyone's pot total. A fid
+with no resolved status yet stays eligible for that read
+(fail-open) and is retried on a later read. Week 1 is never
+re-filtered on either side, and the Balaji week-1 exclusion
+(`POT_WEEK_EXCLUDED_FIDS`) is separate and unchanged. The rule is
+pot-only: standings, Social Credit Scores, Most Thanked, the feed,
+Kindness paid, giving credits, and contributing USDC are all
+unaffected.
+
 ## Weekly Kindness Pot escrow
 
 From week 1 (Monday, Dec 21, 2026, 00:00 Asia/Almaty) the pot is
@@ -256,6 +274,21 @@ with a plain message naming anyone who has none), warns if the
 connected wallet isn't the contract owner, sends the finalize
 transaction, and records it via `markPotFinalized` so the card shows
 "Paid out on-chain" with a Basescan link.
+
+**Winner rollover (Dec 28, 2026):** when the previous week is
+finalized and the signed-in member is one of its winners, and the
+current week is exactly the week after, the Pot tab opens with a
+winner card — "🏆 You won Week N", their exact prize amount, and a
+one-line gold "Roll <amount> USDC into Week <N+1>'s pot" button
+that runs the ordinary contribute flow pre-filled with the prize
+(same wallet guards, balance checks, and status messages — the
+contract pays winners' wallets, so the roll is the winner's own
+tap). A confirmed rollover flips the card to "✓ Rolled over"; the
+card stays hidden once this week's recorded contributions already
+show the winner putting at least the prize in, and "Keep it
+instead" dismisses it per fid + week on that device
+(localStorage `kc-rollover-dismissed`). Client-only — no contract,
+server, or manifest change.
 
 **The one remaining step is Ben's:** deploy `KindnessPot` from his
 wallet (`0x222f5f135B88226cdA77D0d7f44854b948133969` — the deployer
