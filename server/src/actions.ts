@@ -362,6 +362,48 @@ const POT_OWNER_FID = 3354673;
 // from the app afterwards.
 const POT_CONTRACT_ADDRESS_KEY = "pot_contract_address";
 const POT_CONTRACT_TX_HASH_KEY = "pot_contract_tx_hash";
+// Pot winner exclusions, by week: a pot week's weekId (its Monday
+// 00:00 Asia/Almaty as unix seconds) mapped to the fids that cannot
+// win that week's pot. Exactly one entry: week 1 (Dec 21–27, 2026)
+// excludes fid 37 (@balajis.eth), at Ben's request. buildPotLeaders
+// drops an excluded fid from that week's leaders before ranking, so
+// the finalize winner list — which derives from those leaders —
+// excludes him too. The exclusion is pot-only: his credits still
+// count in standings, scores, Most Thanked, the feed, and Kindness
+// paid. Every other week has no exclusions.
+const POT_WEEK_EXCLUDED_FIDS: Record<number, number[]> = {
+  1797793200: [37],
+};
+// Purple-flag pot eligibility, from week 2 onward: from the week
+// whose weekId is 1798398000 (Dec 28, 2026 – Jan 3, 2027) the pot
+// counts a credit only when BOTH sides of it carry the verified
+// Network School flag — the Farcaster profile field
+// profile.networkSchool === true, read per fid from Warpcast's
+// public user-by-fid endpoint. The recipient side: buildPotLeaders
+// drops a recipient whose resolved status is "not flagged" before
+// ranking (so they can neither place nor appear in the finalize
+// list, which derives from the leaders). The giver side: the pot
+// counting itself skips a credit whose GIVER's resolved status is
+// "not flagged", so an unflagged member's thank-you still counts
+// in standings, scores, Most Thanked, the feed, and Kindness paid,
+// but adds nothing to anyone's pot total. The rule is pot-only,
+// and week 1 (weekId 1797793200, already finalized and paid) is
+// never re-filtered on either side. Resolved statuses are cached
+// per fid in pot_settings (key POT_NS_FLAG_CACHE_KEY, a JSON map
+// { [fid]: { flagged, checkedAt } }), refreshed after 24 hours;
+// resolvePotNsFlags below fills the cache for the fids actually in
+// contention — the recipients of in-week credits and the givers of
+// those same credits — before the board is built. A failed lookup
+// keeps the last known status, and a fid with no resolved status
+// yet stays eligible for that read — a Warpcast outage can never
+// break or distort the board — and is retried on a later read.
+const POT_NS_FLAG_RULE_START_WEEK_ID = 1798398000;
+const POT_NS_FLAG_CACHE_TTL_MS = 24 * 60 * 60 * 1000;
+const POT_NS_FLAG_LOOKUP_TIMEOUT_MS = 2500;
+const POT_NS_FLAG_LOOKUP_CONCURRENCY = 4;
+// pot_settings key for the purple-flag status cache described
+// above: one JSON object mapping fid → { flagged, checkedAt }.
+const POT_NS_FLAG_CACHE_KEY = "ns_flag_by_fid";
 // Public Base RPC — used server-side for the pot escrow's plain
 // chain reads: verifying a KindnessPot deployment receipt before
 // its address is stored (setPotContractAddress), plus the
@@ -1104,6 +1146,226 @@ async function resolveCaller(auth: z.infer<typeof authShape>): Promise<CallerIde
     pfpUrl: profile?.pfpUrl ?? null,
     verifiedEthAddresses: profile?.verifiedEthAddresses ?? [],
   };
+}
+
+// ---------- pot purple-flag eligibility ----------
+//
+// The cache lives in pot_settings under POT_NS_FLAG_CACHE_KEY as
+// one JSON object: { [fid]: { flagged, checkedAt } }. An entry
+// counts as resolved whenever its `flagged` is a real boolean —
+// even a stale one: a failed refresh keeps the last known status
+// (see resolvePotNsFlags below).
+
+type NsFlagEntry = { flagged: boolean; checkedAt: number };
+type NsFlagCache = Map<number, NsFlagEntry>;
+
+// The cached flag status for a fid, or null when no status has
+// been resolved yet (a null fid — a legacy row with no giver fid —
+// likewise has no status and stays eligible, fail-open).
+function potNsFlagCacheEntry(cache: NsFlagCache, fid: number | null): NsFlagEntry | null {
+  if (fid === null) return null;
+  return cache.get(fid) ?? null;
+}
+
+async function readNsFlagCache(db: PotDb): Promise<NsFlagCache> {
+  const cache: NsFlagCache = new Map();
+  const [row] = await db
+    .select()
+    .from(schema.potSettings)
+    .where(eq(schema.potSettings.key, POT_NS_FLAG_CACHE_KEY));
+  if (!row) return cache;
+  try {
+    const parsed: unknown = JSON.parse(row.value);
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+      for (const [key, value] of Object.entries(parsed as Record<string, unknown>)) {
+        const fid = Number(key);
+        if (!Number.isInteger(fid) || fid <= 0) continue;
+        if (!value || typeof value !== "object") continue;
+        const entry = value as { flagged?: unknown; checkedAt?: unknown };
+        if (typeof entry.flagged !== "boolean" || typeof entry.checkedAt !== "number") {
+          continue;
+        }
+        cache.set(fid, { flagged: entry.flagged, checkedAt: entry.checkedAt });
+      }
+    }
+  } catch {
+    // A malformed stored value reads as an empty cache — every
+    // status is simply re-resolved on this read.
+  }
+  return cache;
+}
+
+async function writeNsFlagCache(db: PotDb, cache: NsFlagCache): Promise<void> {
+  const obj: Record<string, NsFlagEntry> = {};
+  for (const [fid, entry] of cache) obj[String(fid)] = entry;
+  const value = JSON.stringify(obj);
+  await db
+    .insert(schema.potSettings)
+    .values({ key: POT_NS_FLAG_CACHE_KEY, value })
+    .onConflictDoUpdate({
+      target: schema.potSettings.key,
+      set: { value },
+    });
+}
+
+// The fids actually in contention for a flag-filtered pot week:
+// every recipient with at least one received credit inside the
+// current week's window, plus the previous week's window when
+// that week is a flag-filtered escrow week (its leaders drive the
+// finalize list) — and, for those same in-week credits to those
+// recipients, every GIVER fid, because a credit counts toward the
+// pot only when its giver is flagged too. Weeks before the rule
+// starts contribute nobody, so week 1 never triggers a lookup.
+function potNsFlagCandidateFids(rows: CreditRow[]): number[] {
+  const now = Date.now();
+  if (now < WEEKLY_KINDNESS_POT_START_MS) return [];
+  const potWeek = calendarWeekRange(now);
+  const weeks: { startMs: number; endMs: number }[] = [];
+  if (Math.floor(potWeek.startMs / 1000) >= POT_NS_FLAG_RULE_START_WEEK_ID) {
+    weeks.push({
+      startMs: Math.max(potWeek.startMs, WEEKLY_KINDNESS_POT_START_MS),
+      endMs: potWeek.endMs,
+    });
+  }
+  const prevPotWeek = calendarWeekRange(potWeek.startMs - 1);
+  if (
+    prevPotWeek.startMs >= WEEKLY_KINDNESS_POT_ESCROW_START_MS &&
+    Math.floor(prevPotWeek.startMs / 1000) >= POT_NS_FLAG_RULE_START_WEEK_ID
+  ) {
+    weeks.push({
+      startMs: Math.max(prevPotWeek.startMs, WEEKLY_KINDNESS_POT_START_MS),
+      endMs: prevPotWeek.endMs,
+    });
+  }
+  if (weeks.length === 0) return [];
+  const fids = new Set<number>();
+  for (const row of rows) {
+    if (row.kind === "pot") continue;
+    if (!Number.isInteger(row.recipientFid) || row.recipientFid <= 0) continue;
+    const ts = row.createdAt.getTime();
+    const inWindow = weeks.some((week) => ts >= week.startMs && ts <= week.endMs);
+    if (!inWindow) continue;
+    fids.add(row.recipientFid);
+    if (row.giverFid !== null && Number.isInteger(row.giverFid) && row.giverFid > 0) {
+      fids.add(row.giverFid);
+    }
+  }
+  return [...fids].sort((a, b) => a - b);
+}
+
+// One flag lookup against Warpcast's public user-by-fid endpoint:
+// true when the profile carries networkSchool === true, false when
+// the account resolves without the flag, and null when the lookup
+// itself failed (network error, timeout, non-OK or malformed
+// response) — null is never stored, so the fid keeps its last known
+// status, or stays eligible when it has none, and is retried on a
+// later read.
+async function fetchNetworkSchoolFlag(fid: number): Promise<boolean | null> {
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), POT_NS_FLAG_LOOKUP_TIMEOUT_MS);
+  try {
+    const res = await fetch(`https://api.warpcast.com/v2/user-by-fid?fid=${fid}`, {
+      headers: { accept: "application/json" },
+      signal: ctrl.signal,
+    });
+    if (!res.ok) return null;
+    const data = (await res.json()) as {
+      result?: { user?: { profile?: { networkSchool?: unknown } } };
+    };
+    const user = data.result?.user;
+    if (!user || typeof user !== "object") return null;
+    return user.profile?.networkSchool === true;
+  } catch {
+    return null;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+// Resolves flag statuses for a list of fids with bounded
+// concurrency. Only successful lookups land in the returned map.
+async function lookupNetworkSchoolFlags(fids: number[]): Promise<Map<number, boolean>> {
+  const resolved = new Map<number, boolean>();
+  let nextIndex = 0;
+  const worker = async (): Promise<void> => {
+    while (nextIndex < fids.length) {
+      const fid = fids[nextIndex]!;
+      nextIndex += 1;
+      const flagged = await fetchNetworkSchoolFlag(fid);
+      if (flagged !== null) resolved.set(fid, flagged);
+    }
+  };
+  const workerCount = Math.min(POT_NS_FLAG_LOOKUP_CONCURRENCY, fids.length);
+  await Promise.all(Array.from({ length: workerCount }, () => worker()));
+  return resolved;
+}
+
+// Fills the flag cache for the pot contenders (recipients AND
+// givers — see potNsFlagCandidateFids) whose cached status is
+// missing or older than the TTL, and persists the fresh results
+// to pot_settings. The cache is re-read just before the write and
+// an entry stamped at or after this run's checkedAt always wins,
+// so a concurrent board read's fresher status is never clobbered
+// by this run's older one. Nothing here may fail the board: any
+// error leaves the last known statuses in place (freshly resolved
+// ones are still applied to the in-memory cache for this read) and
+// the next read retries. Returns the cache the board is built
+// from.
+async function resolvePotNsFlags(db: PotDb, rows: CreditRow[]): Promise<NsFlagCache> {
+  let cache: NsFlagCache = new Map();
+  try {
+    cache = await readNsFlagCache(db);
+  } catch {
+    return cache;
+  }
+  try {
+    const candidateFids = potNsFlagCandidateFids(rows);
+    if (candidateFids.length === 0) return cache;
+    const now = Date.now();
+    const staleFids = candidateFids.filter((fid) => {
+      const entry = cache.get(fid);
+      return !(entry && now - entry.checkedAt < POT_NS_FLAG_CACHE_TTL_MS);
+    });
+    if (staleFids.length === 0) return cache;
+    let resolved: Map<number, boolean> | null = null;
+    try {
+      resolved = await lookupNetworkSchoolFlags(staleFids);
+    } catch {
+      resolved = null;
+    }
+    if (!resolved || resolved.size === 0) return cache;
+    const checkedAt = Date.now();
+    // Merge the freshest stored entries first, then apply this
+    // run's results wherever they are not older than what's
+    // stored.
+    try {
+      const fresh = await readNsFlagCache(db);
+      for (const [fid, entry] of fresh) {
+        const current = cache.get(fid);
+        if (!current || entry.checkedAt > current.checkedAt) cache.set(fid, entry);
+      }
+    } catch {
+      // Keep the cache as loaded; the merge is best-effort.
+    }
+    let changed = false;
+    for (const [fid, flagged] of resolved) {
+      const stored = cache.get(fid);
+      if (stored && stored.checkedAt >= checkedAt) continue;
+      cache.set(fid, { flagged, checkedAt });
+      changed = true;
+    }
+    if (changed) {
+      try {
+        await writeNsFlagCache(db, cache);
+      } catch {
+        // The in-memory cache still serves this read; the next
+        // read retries the persist.
+      }
+    }
+  } catch {
+    // Never fail the board over flag resolution.
+  }
+  return cache;
 }
 
 // ---------- board computation ----------
@@ -1894,7 +2156,7 @@ async function applyWebhookEvent(
 export const Actions = {
   getBoard: defineAction({
     description:
-      "Returns the shared NS Kindness Credits board: the newest credits for the public feed, the Social Credit Standings computed from every credit ever given, the most-thanked members of the last 7 days, the community 'kindness paid' totals — the real ETH and USDC tipped through the app, summed per asset from the recorded tip rows (never converted between assets), plus each person's own tipped totals in the standings, and the Weekly Kindness Pot leaders — the top 3 by credits received in the current calendar week (Monday 00:00 through Sunday 23:59, Asia/Almaty; tips received count the same as regular credits), ties broken by earliest received in that week, with the week's start/end instants and date-range label, plus the pot total and 50/30/20 prizes derived from WEEKLY_KINDNESS_POT_USDC. The pot competition starts at WEEKLY_KINDNESS_POT_START_MS (Monday, Dec 21, 2026, 00:00 Asia/Almaty): before that instant hasStarted is false and leaders is empty (credits before the start never count, including the Dec 14–20 week), and from that instant onward the calendar-week logic applies as described. The pot payload also carries the escrow fields: weekId (the current week's Monday 00:00 Asia/Almaty in unix seconds — the KindnessPot contract's weekId), escrowStartsAt (the escrow gate, Monday Dec 21, 2026 00:00 Asia/Almaty), contributions (this week's recorded on-chain pot contributions — kind 'pot' rows, which are excluded from the feed, standings, scores, and Kindness paid; before the board is computed, the list is reconciled against the KindnessPot contract's Contributed events from a stored block watermark, so a contribution whose record call never landed still appears), and lastWeek (the previous calendar week once it was an escrow week: its top 3 by the same ranking plus its finalization record when the owner has finalized it on-chain, otherwise null), plus contractAddress (the KindnessPot escrow contract's address once the owner has deployed it and setPotContractAddress has verified and stored it, otherwise null). When the call carries a Quick Auth token that verifies as the app owner (fid 3354673), the response also includes categorySuggestions — the member-suggested reason categories, newest first; no other caller ever receives that list. Starts empty — there is no sample data.",
+      "Returns the shared NS Kindness Credits board: the newest credits for the public feed, the Social Credit Standings computed from every credit ever given, the most-thanked members of the last 7 days, the community 'kindness paid' totals — the real ETH and USDC tipped through the app, summed per asset from the recorded tip rows (never converted between assets), plus each person's own tipped totals in the standings, and the Weekly Kindness Pot leaders — the top 3 by credits received in the current calendar week (Monday 00:00 through Sunday 23:59, Asia/Almaty; tips received count the same as regular credits), ties broken by earliest received in that week, with the week's start/end instants and date-range label, plus the pot total and 50/30/20 prizes derived from WEEKLY_KINDNESS_POT_USDC. From week 2 onward (weekId >= 1798398000) the pot counts a credit only when both its recipient and its giver carry the verified Network School flag (profile.networkSchool on Warpcast's user-by-fid, resolved per fid and cached 24h in pot_settings, fail-open while a fid has no resolved status yet); week 1 is never re-filtered on either side, and standings, scores, Most Thanked, the feed, and Kindness paid count every credit regardless. The pot competition starts at WEEKLY_KINDNESS_POT_START_MS (Monday, Dec 21, 2026, 00:00 Asia/Almaty): before that instant hasStarted is false and leaders is empty (credits before the start never count, including the Dec 14–20 week), and from that instant onward the calendar-week logic applies as described. The pot payload also carries the escrow fields: weekId (the current week's Monday 00:00 Asia/Almaty in unix seconds — the KindnessPot contract's weekId), escrowStartsAt (the escrow gate, Monday Dec 21, 2026 00:00 Asia/Almaty), contributions (this week's recorded on-chain pot contributions — kind 'pot' rows, which are excluded from the feed, standings, scores, and Kindness paid; before the board is computed, the list is reconciled against the KindnessPot contract's Contributed events from a stored block watermark, so a contribution whose record call never landed still appears), and lastWeek (the previous calendar week once it was an escrow week: its top 3 by the same ranking plus its finalization record when the owner has finalized it on-chain, otherwise null), plus contractAddress (the KindnessPot escrow contract's address once the owner has deployed it and setPotContractAddress has verified and stored it, otherwise null). When the call carries a Quick Auth token that verifies as the app owner (fid 3354673), the response also includes categorySuggestions — the member-suggested reason categories, newest first; no other caller ever receives that list. Starts empty — there is no sample data.",
     request: z.object({ auth: authShape.optional() }),
     response: boardResponse,
     async handler(ctx, args): Promise<z.infer<typeof boardResponse>> {
@@ -1928,6 +2190,13 @@ export const Actions = {
       // everything computed below — feed, standings, scores, pot,
       // Kindness paid — with the earliest row kept.
       rows = dedupeCreditRows(rows);
+      // Fill the purple-flag cache for this week's (and last
+      // week's) pot contenders — recipients and the givers of
+      // their in-week credits — before the pot counting and
+      // leaders are built, so both can apply the week-2-onward
+      // flag rule from the resolved statuses. Never allowed to
+      // fail the board (see resolvePotNsFlags).
+      const nsFlagCache = await resolvePotNsFlags(db, rows);
       const now = Date.now();
       const weekStart = now - WEEK_MS;
       // The pot's calendar week (Mon 00:00 – Sun 23:59, Asia/Almaty),
@@ -2021,18 +2290,38 @@ export const Actions = {
         if (thisWeek) {
           recipient.receivedThisWeek += 1;
         }
+        // Purple-flag giver gate (flag-gated weeks only — week 2
+        // onward): a credit counts toward the pot only when its
+        // giver's resolved flag status is not "not flagged". A
+        // giver with no resolved status yet keeps the credit
+        // counting for this read (fail-open — see
+        // resolvePotNsFlags). Week 1 is not flag-gated, so its
+        // counting is exactly as before. The recipient-side gate
+        // lives in buildPotLeaders below; standings, scores, Most
+        // Thanked, and Kindness paid above count every credit
+        // regardless.
+        const giverFlagEntry = potNsFlagCacheEntry(nsFlagCache, row.giverFid);
+        const giverFlaggedOut = giverFlagEntry !== null && giverFlagEntry.flagged === false;
         if (potHasStarted && ts >= potEffectiveStartMs && ts <= potWeek.endMs) {
-          potReceivedCount.set(rKey, (potReceivedCount.get(rKey) ?? 0) + 1);
-          const prevEarliest = potEarliestReceived.get(rKey);
-          if (prevEarliest === undefined || ts < prevEarliest) {
-            potEarliestReceived.set(rKey, ts);
+          const weekFlagGated =
+            Math.floor(potWeek.startMs / 1000) >= POT_NS_FLAG_RULE_START_WEEK_ID;
+          if (!weekFlagGated || !giverFlaggedOut) {
+            potReceivedCount.set(rKey, (potReceivedCount.get(rKey) ?? 0) + 1);
+            const prevEarliest = potEarliestReceived.get(rKey);
+            if (prevEarliest === undefined || ts < prevEarliest) {
+              potEarliestReceived.set(rKey, ts);
+            }
           }
         }
         if (potHasStarted && ts >= prevPotEffectiveStartMs && ts <= prevPotWeek.endMs) {
-          prevPotReceivedCount.set(rKey, (prevPotReceivedCount.get(rKey) ?? 0) + 1);
-          const prevEarliest = prevPotEarliestReceived.get(rKey);
-          if (prevEarliest === undefined || ts < prevEarliest) {
-            prevPotEarliestReceived.set(rKey, ts);
+          const prevWeekFlagGated =
+            Math.floor(prevPotWeek.startMs / 1000) >= POT_NS_FLAG_RULE_START_WEEK_ID;
+          if (!prevWeekFlagGated || !giverFlaggedOut) {
+            prevPotReceivedCount.set(rKey, (prevPotReceivedCount.get(rKey) ?? 0) + 1);
+            const prevEarliest = prevPotEarliestReceived.get(rKey);
+            if (prevEarliest === undefined || ts < prevEarliest) {
+              prevPotEarliestReceived.set(rKey, ts);
+            }
           }
         }
       }
@@ -2064,6 +2353,17 @@ export const Actions = {
       // broken by earliest received in that week. Prizes are the
       // 50/30/20 split of WEEKLY_KINDNESS_POT_USDC. The same builder
       // serves the current week and the previous (finalize) week.
+      // Fids excluded for the week (POT_WEEK_EXCLUDED_FIDS, keyed by
+      // the week's weekId) are dropped before ranking, so they can
+      // neither place nor be finalized. From week 2 onward (weekId
+      // >= POT_NS_FLAG_RULE_START_WEEK_ID) a recipient whose
+      // resolved purple-flag status is "not flagged" is dropped the
+      // same way, before ranking; a fid with no resolved status yet
+      // stays eligible (benefit of the doubt — see
+      // resolvePotNsFlags). The counts themselves already exclude
+      // credits from resolved-not-flagged givers for those weeks
+      // (see the counting loop above). Week 1 predates the flag
+      // rule and is never re-filtered on either side.
       const potPrizesUsdc = WEEKLY_KINDNESS_POT_SPLIT.map(
         (share) => Math.round(WEEKLY_KINDNESS_POT_USDC * share * 100) / 100,
       );
@@ -2071,8 +2371,17 @@ export const Actions = {
         countMap: Map<string, number>,
         earliestMap: Map<string, number>,
         weekStartMs: number,
-      ): z.infer<typeof potLeaderShape>[] =>
-        [...people.values()]
+      ): z.infer<typeof potLeaderShape>[] => {
+        const weekIdSec = Math.floor(weekStartMs / 1000);
+        const excludedFids = POT_WEEK_EXCLUDED_FIDS[weekIdSec] ?? [];
+        const flagRuleApplies = weekIdSec >= POT_NS_FLAG_RULE_START_WEEK_ID;
+        return [...people.values()]
+          .filter((p) => p.fid === null || !excludedFids.includes(p.fid))
+          .filter((p) => {
+            if (!flagRuleApplies) return true;
+            const entry = potNsFlagCacheEntry(nsFlagCache, p.fid);
+            return !(entry && entry.flagged === false);
+          })
           .filter((p) => (countMap.get(p.key) ?? 0) > 0)
           .sort((a, b) => {
             const ca = countMap.get(a.key) ?? 0;
@@ -2095,6 +2404,7 @@ export const Actions = {
               earliestMap.get(p.key) ?? weekStartMs,
             ).toISOString(),
           }));
+      };
       const potLeaders = buildPotLeaders(potReceivedCount, potEarliestReceived, potWeek.startMs);
 
       // This week's recorded escrow contributions (newest first —
