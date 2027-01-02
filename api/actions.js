@@ -360,24 +360,29 @@ const POT_WEEK_EXCLUDED_FIDS = {
   1797793200: [37]
 };
 // Purple-flag pot eligibility, from week 2 onward: from the week
-// whose weekId is 1798398000 (Dec 28, 2026 – Jan 3, 2027) a pot
-// recipient must carry the verified Network School flag — the
-// Farcaster profile field profile.networkSchool === true, read per
-// fid from Warpcast's public user-by-fid endpoint — to appear in
-// the pot leaders (and therefore in the finalize list, which
-// derives from them). buildPotLeaders drops a recipient whose
-// resolved status is "not flagged" before ranking, alongside the
-// per-week exclusions above. The rule is pot-only: credits,
-// standings, scores, Most Thanked, the feed, and Kindness paid are
-// unchanged for everyone, and week 1 (weekId 1797793200, already
-// finalized and paid) is never re-filtered. Resolved statuses are
-// cached per fid on the board doc (doc.nsFlagByFid —
-// { [fid]: { flagged, checkedAt } }), refreshed after 24 hours;
-// resolvePotNsFlags below fills the cache for the fids actually in
-// contention before the board is built. A failed lookup keeps the
-// last known status, and a fid with no resolved status yet stays
-// eligible for that read — a Warpcast outage can never break or
-// distort the board — and is retried on a later read.
+// whose weekId is 1798398000 (Dec 28, 2026 – Jan 3, 2027) the pot
+// counts a credit only when BOTH sides of it carry the verified
+// Network School flag — the Farcaster profile field
+// profile.networkSchool === true, read per fid from Warpcast's
+// public user-by-fid endpoint. The recipient side: buildPotLeaders
+// drops a recipient whose resolved status is "not flagged" before
+// ranking, alongside the per-week exclusions above, so they can
+// neither place nor appear in the finalize list, which derives
+// from the leaders. The giver side: the pot counting itself skips
+// a credit whose GIVER's resolved status is "not flagged", so an
+// unflagged member's thank-you still counts in standings, scores,
+// Most Thanked, the feed, and Kindness paid, but adds nothing to
+// anyone's pot total. The rule is pot-only, and week 1 (weekId
+// 1797793200, already finalized and paid) is never re-filtered on
+// either side. Resolved statuses are cached per fid on the board
+// doc (doc.nsFlagByFid — { [fid]: { flagged, checkedAt } }),
+// refreshed after 24 hours; resolvePotNsFlags below fills the
+// cache for the fids actually in contention — the recipients of
+// in-week credits and the givers of those same credits — before
+// the board is built. A failed lookup keeps the last known status,
+// and a fid with no resolved status yet stays eligible for that
+// read — a Warpcast outage can never break or distort the board —
+// and is retried on a later read.
 const POT_NS_FLAG_RULE_START_WEEK_ID = 1798398000;
 const POT_NS_FLAG_CACHE_TTL_MS = 24 * 60 * 60 * 1000;
 const POT_NS_FLAG_LOOKUP_TIMEOUT_MS = 2500;
@@ -812,8 +817,10 @@ function potNsFlagCacheEntry(doc, fid) {
 // every recipient with at least one received credit inside the
 // current week's window, plus the previous week's window when
 // that week is a flag-filtered escrow week (its leaders drive the
-// finalize list). Weeks before the rule starts contribute nobody,
-// so week 1 never triggers a lookup.
+// finalize list) — and, for those same in-week credits to those
+// recipients, every GIVER fid, because a credit counts toward the
+// pot only when its giver is flagged too. Weeks before the rule
+// starts contribute nobody, so week 1 never triggers a lookup.
 function potNsFlagCandidateFids(doc) {
   const now = Date.now();
   if (now < WEEKLY_KINDNESS_POT_START_MS) return [];
@@ -843,7 +850,11 @@ function potNsFlagCandidateFids(doc) {
     const inWindow = weeks.some(
       (week) => row.createdAt >= week.startMs && row.createdAt <= week.endMs
     );
-    if (inWindow) fids.add(row.recipientFid);
+    if (!inWindow) continue;
+    fids.add(row.recipientFid);
+    if (Number.isInteger(row.giverFid) && row.giverFid > 0) {
+      fids.add(row.giverFid);
+    }
   }
   return Array.from(fids).sort((a, b) => a - b);
 }
@@ -1210,18 +1221,37 @@ function buildBoard(doc, viewerFid) {
     if (thisWeek) {
       recipient.receivedThisWeek += 1;
     }
+    // Purple-flag giver gate (flag-gated weeks only — week 2
+    // onward): a credit counts toward the pot only when its
+    // giver's resolved flag status is not "not flagged". A giver
+    // with no resolved status yet keeps the credit counting for
+    // this read (fail-open — see resolvePotNsFlags). Week 1 is not
+    // flag-gated, so its counting is exactly as before. The
+    // recipient-side gate lives in buildPotLeaders below;
+    // standings, scores, Most Thanked, and Kindness paid above
+    // count every credit regardless.
+    const giverFlagEntry = potNsFlagCacheEntry(doc, row.giverFid);
+    const giverFlaggedOut = !!giverFlagEntry && giverFlagEntry.flagged === false;
     if (potHasStarted && row.createdAt >= potEffectiveStartMs && row.createdAt <= potWeek.endMs) {
-      potReceivedCount.set(rKey, (potReceivedCount.get(rKey) || 0) + 1);
-      const prevEarliest = potEarliestReceived.get(rKey);
-      if (prevEarliest === undefined || row.createdAt < prevEarliest) {
-        potEarliestReceived.set(rKey, row.createdAt);
+      const weekFlagGated =
+        Math.floor(potWeek.startMs / 1000) >= POT_NS_FLAG_RULE_START_WEEK_ID;
+      if (!weekFlagGated || !giverFlaggedOut) {
+        potReceivedCount.set(rKey, (potReceivedCount.get(rKey) || 0) + 1);
+        const prevEarliest = potEarliestReceived.get(rKey);
+        if (prevEarliest === undefined || row.createdAt < prevEarliest) {
+          potEarliestReceived.set(rKey, row.createdAt);
+        }
       }
     }
     if (potHasStarted && row.createdAt >= prevPotEffectiveStartMs && row.createdAt <= prevPotWeek.endMs) {
-      prevPotReceivedCount.set(rKey, (prevPotReceivedCount.get(rKey) || 0) + 1);
-      const prevEarliest = prevPotEarliestReceived.get(rKey);
-      if (prevEarliest === undefined || row.createdAt < prevEarliest) {
-        prevPotEarliestReceived.set(rKey, row.createdAt);
+      const prevWeekFlagGated =
+        Math.floor(prevPotWeek.startMs / 1000) >= POT_NS_FLAG_RULE_START_WEEK_ID;
+      if (!prevWeekFlagGated || !giverFlaggedOut) {
+        prevPotReceivedCount.set(rKey, (prevPotReceivedCount.get(rKey) || 0) + 1);
+        const prevEarliest = prevPotEarliestReceived.get(rKey);
+        if (prevEarliest === undefined || row.createdAt < prevEarliest) {
+          prevPotEarliestReceived.set(rKey, row.createdAt);
+        }
       }
     }
   }
@@ -1260,8 +1290,10 @@ function buildBoard(doc, viewerFid) {
   // recipient whose resolved purple-flag status is "not flagged" is
   // dropped the same way, before ranking; a fid with no resolved
   // status yet stays eligible (benefit of the doubt — see
-  // resolvePotNsFlags). Week 1 predates the rule and is never
-  // re-filtered.
+  // resolvePotNsFlags). The counts themselves already exclude
+  // credits from resolved-not-flagged givers for those weeks (see
+  // the counting loop above). Week 1 predates the rule and is never
+  // re-filtered on either side.
   const buildPotLeaders = (countMap, earliestMap, weekStartMs) => {
     const weekIdSec = Math.floor(weekStartMs / 1000);
     const excludedFids = POT_WEEK_EXCLUDED_FIDS[weekIdSec] || [];
